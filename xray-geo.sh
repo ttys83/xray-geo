@@ -14,9 +14,9 @@ PORT=12347
 
 fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
+    printf 'Usage: %s check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
+    printf '       %s geo-version|geo-update|status|disable\n' "${0##*/}"
     cat <<'HELP'
-Usage: xray-geo.sh check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]
-       xray-geo.sh geo-version|geo-update|status|disable
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
 Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip:de.
 A profile is a one-line vless:// XHTTP link. '-' reads it from standard input.
