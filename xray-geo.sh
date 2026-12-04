@@ -1,0 +1,535 @@
+#!/bin/sh
+# OpenWrt 25.12 / IPv4 transparent LAN proxy.
+set -eu
+umask 077
+
+STATE=/etc/xray-geo
+CONFIG=$STATE/config.json
+ASSETS=/usr/share/xray
+FIREWALL=/etc/nftables.d/95-xray-geo.nft
+ROUTE=/etc/init.d/xray-geo-route
+XRAY_INIT=/etc/init.d/xray
+XRAY_UCI=/etc/config/xray
+PORT=12347
+
+fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+Usage: xray-geo.sh check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]
+       xray-geo.sh geo-version|geo-update|status|disable
+Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
+Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip:de.
+A profile is a one-line vless:// XHTTP link. '-' reads it from standard input.
+Without --profile, the existing managed profile is reused.
+check installs missing dependencies and validates without activating the proxy.
+geo-version refreshes APK indexes and compares installed and repository geodata versions.
+geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
+HELP
+}
+
+geo_package_version() {
+    local resolved=$1 package=$2 owner report version
+    owner=$(apk info --who-owns "$resolved" 2>/dev/null || :)
+    case "$owner" in
+        *" is owned by $package-"*)
+            version=${owner##* is owned by "$package"-}
+            ;;
+        *) version= ;;
+    esac
+
+    [ -n "$version" ] || return 1
+    if ! report=$(apk audit --system "${resolved%/*}/" 2>/dev/null) ||
+       printf '%s\n' "$report" | awk -v file="$resolved" '
+           $NF == file || "/" $NF == file { changed = 1 }
+           END { exit !changed }'; then
+        return 1
+    fi
+    printf '%s\n' "$version"
+}
+
+geo_version() {
+    local name=$1 file=$2 package=$3 resolved version comparison relation available result digest
+
+    if [ ! -s "$file" ]; then
+        printf '%s: database missing or empty (%s)\n' "$name" "$file" >&2
+        return 1
+    fi
+
+    resolved=$(readlink -f "$file")
+    if ! version=$(geo_package_version "$resolved" "$package"); then
+        digest=$(sha256sum "$file")
+        printf '%s: unmanaged or modified database (%s); version unknown; SHA-256 %s\n' \
+            "$name" "$resolved" "${digest%% *}"
+        return
+    fi
+
+    if ! apk policy "$package" 2>/dev/null | awk '
+        /^    [^[:space:]]/ && $1 != "lib/apk/db/installed" { found = 1 }
+        END { exit !found }'; then
+        printf '%s: installed %s; repository version unavailable\n' "$name" "$version"
+        return
+    fi
+
+    comparison=$(apk version "$package" 2>/dev/null | awk -v name="$package-$version" '$1 == name { print $2, $3; exit }')
+    relation=${comparison%% *}
+    available=${comparison#* }
+    case "$relation" in
+        '<') result='update available' ;;
+        '=') result='up to date' ;;
+        '>') result='installed version is newer' ;;
+        *) printf '%s: installed %s; repository version unavailable\n' "$name" "$version"; return ;;
+    esac
+    printf '%s: installed %s; repository %s; %s\n' "$name" "$version" "$available" "$result"
+}
+
+geo_versions() {
+    local result=0
+    geo_version GeoIP "$ASSETS/geoip.dat" v2ray-geoip || result=1
+    geo_version GeoSite "$ASSETS/geosite.dat" v2ray-geosite || result=1
+    return "$result"
+}
+
+repair_missing_geodata() {
+    [ -s "$ASSETS/geoip.dat" ] || apk fix --reinstall v2ray-geoip
+    [ -s "$ASSETS/geosite.dat" ] || apk fix --reinstall v2ray-geosite
+    [ -s "$ASSETS/geoip.dat" ] && [ -s "$ASSETS/geosite.dat" ] || fail 'GeoSite or GeoIP database missing'
+}
+
+test_xray_config() {
+    XRAY_LOCATION_ASSET="$ASSETS" xray run -test -config "$1" > "$work/xray-test.log" 2>&1
+}
+
+wait_for_xray() {
+    local attempt=0 port_hex
+    port_hex=$(printf '%04X' "$PORT")
+    while [ "$attempt" -lt 15 ]; do
+        if awk -v port="$port_hex" '$2 == "0100007F:" port && $4 == "0A" { found = 1 } END { exit !found }' /proc/net/tcp; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
+}
+
+geo_update() {
+    local package file resolved
+    command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
+    for package in v2ray-geoip v2ray-geosite; do
+        file=$ASSETS/${package#v2ray-}.dat
+        if [ -s "$file" ]; then
+            resolved=$(readlink -f "$file")
+            geo_package_version "$resolved" "$package" >/dev/null || fail "unmanaged or modified database ($file); move it aside before updating"
+        fi
+    done
+
+    apk --timeout 15 update || fail 'could not refresh all APK indexes'
+    set --
+    for package in v2ray-geoip v2ray-geosite; do
+        apk info -e "$package" >/dev/null 2>&1 || set -- "$@" "$package"
+    done
+    if [ "$#" -gt 0 ]; then
+        apk add "$@" || fail 'could not install missing geodata packages'
+    fi
+    apk upgrade v2ray-geoip v2ray-geosite || fail 'could not upgrade geodata packages'
+    repair_missing_geodata
+
+    if [ -f "$CONFIG" ] && [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]; then
+        test_xray_config "$CONFIG" || fail 'geodata packages updated; Xray configuration validation failed and the service was not restarted'
+        if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" running; then
+            "$XRAY_INIT" restart && wait_for_xray || fail 'geodata packages updated; Xray did not resume listening after restart'
+            printf '%s\n' 'Xray restarted with the installed geodata'
+        fi
+    fi
+    geo_versions
+}
+
+[ "$#" -gt 0 ] || { usage; exit 1; }
+action=$1
+shift
+case "$action" in
+    -h|--help) usage; exit ;;
+    check|apply|geo-version|geo-update|status|disable) ;;
+    *) usage; exit 1 ;;
+esac
+rules=$STATE/rules.txt
+profile=
+lan_device=
+while [ "$#" -gt 0 ]; do
+    [ "$action" = check ] || [ "$action" = apply ] || fail 'unexpected argument'
+    [ "$#" -ge 2 ] || fail "missing value for $1"
+    case "$1" in
+        --rules) rules=$2 ;;
+        --profile) profile=$2 ;;
+        --lan-device) lan_device=$2 ;;
+        *) fail "unknown option: $1" ;;
+    esac
+    shift 2
+done
+[ "$(id -u)" = 0 ] || fail 'run as root'
+
+if [ "$action" = geo-version ]; then
+    command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
+    if ! apk --timeout 15 update >&2; then
+        printf '%s\n' 'xray-geo: could not refresh all APK indexes; checking cached versions' >&2
+        geo_versions || :
+        exit 1
+    fi
+    geo_versions
+    exit
+fi
+
+if [ "$action" = status ]; then
+    if [ -f "$FIREWALL" ]; then
+        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting
+        ip -4 rule show pref 90
+        "$XRAY_INIT" status
+    else
+        printf '%s\n' 'LAN interception disabled'
+    fi
+    exit
+fi
+
+lock=/var/lock/xray-geo.lock
+mkdir -p /var/lock
+mkdir "$lock" 2>/dev/null || fail "another invocation holds $lock"
+work=
+trap 'if [ -n "$work" ]; then rm -rf "$work"; fi; rmdir "$lock"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(mktemp -d /tmp/xray-geo.XXXXXX)
+
+if [ "$action" = geo-update ]; then
+    geo_update
+    exit
+fi
+
+if [ "$action" = disable ]; then
+    [ -f "$CONFIG" ] || fail 'no managed Xray configuration found'
+    [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
+    if [ -f "$FIREWALL" ]; then
+        mv "$FIREWALL" "$work/firewall"
+        if ! fw4 reload; then
+            mv "$work/firewall" "$FIREWALL"
+            fw4 reload || :
+            fail 'firewall reload failed; previous include restored'
+        fi
+    fi
+    "$ROUTE" disable
+    "$ROUTE" stop
+    "$XRAY_INIT" disable
+    "$XRAY_INIT" stop
+    printf '%s\n' 'LAN interception disabled'
+    exit
+fi
+
+case "$rules" in
+    /*) ;;
+    *) rules=$(pwd)/$rules ;;
+esac
+[ -f "$rules" ] && [ -r "$rules" ] || fail "$rules: cannot read rules file"
+case "$profile" in
+    -) cat > "$work/link" ;;
+    '') [ -f "$CONFIG" ] || fail 'first run requires --profile FILE or --profile -' ;;
+    *) [ -r "$profile" ] || fail 'cannot read profile file'; cat "$profile" > "$work/link" ;;
+esac
+command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
+command -v fw4 >/dev/null || fail 'firewall4 is required'
+command -v ucode >/dev/null || fail 'ucode is required'
+if [ -z "$lan_device" ]; then
+    lan_device=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device')
+fi
+case "$lan_device" in
+    ''|*[!a-zA-Z0-9_.-]*) fail 'unable to identify the LAN device' ;;
+esac
+[ "${#lan_device}" -le 15 ] && [ -d "/sys/class/net/$lan_device" ] || fail 'LAN device does not exist'
+
+set --
+command -v xray >/dev/null || set -- "$@" xray-core
+[ -s "$ASSETS/geoip.dat" ] || set -- "$@" v2ray-geoip
+[ -s "$ASSETS/geosite.dat" ] || set -- "$@" v2ray-geosite
+apk info -e ip-full >/dev/null 2>&1 || set -- "$@" ip-full
+apk info -e kmod-nft-tproxy >/dev/null 2>&1 || set -- "$@" kmod-nft-tproxy
+if [ "$#" -gt 0 ]; then
+    apk update
+    apk add "$@"
+fi
+# apk add leaves installed packages alone even when a managed asset was deleted.
+repair_missing_geodata
+[ -x "$XRAY_INIT" ] && [ -f "$XRAY_UCI" ] || fail 'standard OpenWrt Xray service missing'
+
+# Pass credentials via a private file, never via process arguments.
+profile_source=${profile:-$CONFIG}
+if [ "$profile_source" = - ]; then profile_source='standard input'; fi
+ucode -S - "$work/link" "$rules" "$CONFIG" "$PORT" "$profile_source" > "$work/config.json" <<'UCODE'
+import { readfile } from 'fs';
+
+let profile_source = ARGV[4];
+function check(condition, message) {
+    if (!condition) {
+        warn((profile_source ? profile_source + ': ' : '') + message + '\n');
+        exit(1);
+    }
+}
+
+function decode(value) {
+    check(!match(replace(value, /%[0-9a-fA-F]{2}/g, ''), /%/), 'invalid percent encoding in profile');
+    value = replace(value, /\+/g, ' ');
+    value = replace(value, /%([0-9a-fA-F]{2})/g, (all, hex) => chr(int(hex, 16)));
+    check(!match(value, /[[:cntrl:]]/), 'control character in profile');
+    return value;
+}
+
+function make_proxy(link) {
+    let match_uri = match(trim(link), /^vless:\/\/([0-9A-Fa-f-]+)@(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+):([0-9]+)\?([^#[:space:]]+)(#[^\r\n]*)?$/);
+    check(match_uri && match(match_uri[1], /^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/), 'expected a VLESS link with a UUID');
+    let port = int(match_uri[3], 10);
+    check(port >= 1 && port <= 65535, 'invalid VLESS port');
+    let params = {};
+    for (let item in split(match_uri[4], '&')) {
+        let fields = match(item, /^([a-zA-Z0-9_][a-zA-Z0-9_-]*)=(.*)$/);
+        check(fields && !(fields[1] in params), 'invalid or repeated parameter in profile');
+        params[fields[1]] = decode(fields[2]);
+    }
+    check(params.type == 'xhttp', 'only XHTTP profiles are supported');
+    check(params.security == 'tls' || params.security == 'reality', 'expected TLS or REALITY');
+    check(!params.flow, 'this XHTTP profile must use an empty flow');
+    let host = replace(match_uri[2], /[\[\]]/g, '');
+    let transport = { path: params.path || '/', mode: params.mode || 'auto' };
+    check(match(transport.mode, /^(auto|packet-up|stream-up|stream-one)$/), 'invalid XHTTP mode');
+    if (params.host)
+        transport.host = params.host;
+    if (params.extra) {
+        try { transport.extra = json(params.extra); }
+        catch (e) { check(false, 'invalid JSON in XHTTP extra'); }
+        check(type(transport.extra) == 'object', 'XHTTP extra must be a JSON object');
+    }
+    let stream = { network: 'xhttp', security: params.security, xhttpSettings: transport };
+    if (params.security == 'tls') {
+        let tls = { serverName: params.sni || host };
+        if (params.alpn)
+            tls.alpn = split(params.alpn, ',');
+        if (params.fp)
+            tls.fingerprint = params.fp;
+        if (params.ech)
+            tls.echConfigList = params.ech;
+        if (params.pcs)
+            tls.pinnedPeerCertSha256 = params.pcs;
+        if (params.vcn)
+            tls.verifyPeerCertByName = params.vcn;
+        check(!params.allowInsecure || match(params.allowInsecure, /^(0|false)$/), 'TLS certificate verification is required');
+        stream.tlsSettings = tls;
+    } else {
+        check(params.pbk && params.sni, 'REALITY requires pbk and sni');
+        stream.realitySettings = {
+            password: params.pbk, serverName: params.sni, fingerprint: params.fp || 'chrome',
+            shortId: params.sid || '', spiderX: params.spx || ''
+        };
+        if (params.pqv)
+            stream.realitySettings.mldsa65Verify = params.pqv;
+    }
+    return {
+        tag: 'proxy', protocol: 'vless', streamSettings: stream,
+        settings: { vnext: [{ address: host, port,
+            users: [{ id: match_uri[1], encryption: params.encryption || 'none' }] }] }
+    };
+}
+
+function valid_domain(host) {
+    return length(host) <= 253 &&
+        match(host, /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/);
+}
+
+let link = readfile(ARGV[0]);
+let proxy;
+if (link != null) {
+    proxy = make_proxy(link);
+} else {
+    try { proxy = json(readfile(ARGV[2])).outbounds[1]; }
+    catch (e) { check(false, 'unable to read the saved VLESS profile'); }
+    check(proxy?.tag == 'proxy' && proxy.protocol == 'vless', 'managed VLESS profile missing');
+}
+profile_source = null;
+
+let rules_file = ARGV[1];
+let rules_text = readfile(rules_file);
+check(rules_text != null, rules_file + ': cannot read rules file');
+let domains = [], addresses = [];
+let seen = {};
+let line_number = 0;
+for (let line in split(rules_text, '\n')) {
+    line_number++;
+    let rule = trim(replace(line, /#.*/, ''));
+    if (!rule) continue;
+    let destination = domains;
+    if (match(rule, /^geoip:[a-zA-Z0-9_-]+$/)) {
+        destination = addresses;
+    } else if (!match(rule, /^geosite:[a-zA-Z0-9_-]+(@!?[a-zA-Z0-9_-]+)?$/)) {
+        let host = lc(replace(replace(rule, /^domain:/, ''), /\.$/, ''));
+        check(valid_domain(host), rules_file + ':' + line_number + ': invalid rule. ' +
+              'Use a domain such as example.org or domain:example.org, or a tag such as geosite:youtube or geoip:de. ' +
+              'Enter one rule per line, without a URL, port, or wildcard.');
+        rule = 'domain:' + host;
+    }
+    if (seen[rule]) continue;
+    seen[rule] = true;
+    push(destination, rule);
+}
+let rules = [];
+if (length(domains)) push(rules, { type: 'field', domain: domains, outboundTag: 'proxy' });
+if (length(addresses)) push(rules, { type: 'field', ip: addresses, outboundTag: 'proxy' });
+print(sprintf('%J\n', {
+    log: { loglevel: 'warning' },
+    inbounds: [{
+        tag: 'lan', listen: '127.0.0.1', port: int(ARGV[3]), protocol: 'dokodemo-door',
+        settings: { network: 'tcp,udp', followRedirect: true },
+        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true },
+        streamSettings: { sockopt: { tproxy: 'tproxy' } }
+    }],
+    outbounds: [{ tag: 'direct', protocol: 'freedom' }, proxy],
+    routing: { domainStrategy: 'AsIs', rules }
+}));
+UCODE
+
+if ! test_xray_config "$work/config.json"; then
+    # Xray may quote credentials in other diagnostics. Extract only a geodata tag.
+    bad_tag=$(sed -nE 's/.*illegal (domain|ip) rule: ((geosite|geoip):[a-zA-Z0-9_@!-]+) > common\/geodata:.*/\2/p' "$work/xray-test.log" | head -n 1)
+    if [ -n "$bad_tag" ]; then
+        line=$(awk -v tag="$bad_tag" '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 == tag) { print NR; exit; } }' "$rules")
+        fail "$rules${line:+:$line}: tag '$bad_tag' could not be loaded from the installed ${bad_tag%%:*} database"
+    fi
+    fail "Xray validation failed; check VLESS profile ($profile_source) and routing rules ($rules)"
+fi
+if [ "$action" = check ]; then
+    printf '%s\n' 'Xray profile and geo rules validated'
+    geo_versions
+    exit
+fi
+
+if [ -f "$CONFIG" ]; then
+    [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
+else
+    [ "$(uci -q get xray.enabled.enabled || :)" = 0 ] && ! "$XRAY_INIT" running || fail 'an existing Xray service is configured; review it before applying'
+    [ ! -e "$FIREWALL" ] && [ ! -e "$ROUTE" ] || fail 'managed firewall or routing path already exists'
+fi
+
+cat > "$work/firewall.new" <<NFT
+chain xray_geo_prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    iifname != "$lan_device" return
+    meta nfproto != ipv4 return
+    fib daddr type local return
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+    udp dport 53 return
+    tcp dport 53 return
+    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$PORT meta mark set meta mark | 0x40000000 counter accept
+    meta l4proto { tcp, udp } counter drop
+}
+NFT
+
+cat > "$work/route.new" <<ROUTE_DEVICE
+#!/bin/sh /etc/rc.common
+lan_device='$lan_device'
+ROUTE_DEVICE
+cat >> "$work/route.new" <<'ROUTE_SCRIPT'
+START=18
+STOP=91
+
+priority=90
+mark=0x40000000
+route_table=190
+
+has_rule() {
+    ip -4 rule show pref "$priority" |
+        grep -F " iif $lan_device " |
+        grep -F " fwmark $mark/$mark " |
+        grep -Eq "lookup $route_table([[:space:]]|$)"
+}
+
+start() {
+    if ! has_rule; then
+        if [ -n "$(ip -4 rule show pref "$priority")" ] ||
+           [ -n "$(ip -4 route show table "$route_table" 2>/dev/null)" ]; then
+            echo 'xray-geo: policy priority or routing table already in use' >&2
+            return 1
+        fi
+    fi
+    ip -4 route replace local 0.0.0.0/0 dev lo table "$route_table" || return 1
+    # Only incoming packets should use the local-delivery table.
+    if ! has_rule && ! ip -4 rule add pref "$priority" iif "$lan_device" fwmark "$mark/$mark" table "$route_table"; then
+        ip -4 route del local 0.0.0.0/0 dev lo table "$route_table"
+        return 1
+    fi
+}
+
+stop() {
+    if has_rule; then
+        ip -4 rule del pref "$priority" iif "$lan_device" fwmark "$mark/$mark" table "$route_table" || return 1
+        ip -4 route del local 0.0.0.0/0 dev lo table "$route_table"
+    fi
+}
+ROUTE_SCRIPT
+
+cat > "$work/uci.new" <<UCI
+config xray 'enabled'
+    option enabled '1'
+
+config xray 'config'
+    list conffiles '$CONFIG'
+    option datadir '$ASSETS'
+    option format 'json'
+UCI
+
+save() { if [ -f "$1" ]; then cp -p "$1" "$work/$2.old"; fi; }
+restore() {
+    if [ -f "$work/$2.old" ]; then
+        cp -p "$work/$2.old" "$1"
+    else
+        rm -f "$1"
+    fi
+}
+install_file() {
+    cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
+}
+
+save "$CONFIG" config
+save "$XRAY_UCI" uci
+save "$ROUTE" route
+save "$FIREWALL" firewall
+was_active=0
+[ ! -f "$FIREWALL" ] || was_active=1
+rollback() {
+    trap '' INT TERM
+    restore "$FIREWALL" firewall
+    fw4 reload || printf '%s\n' 'xray-geo: firewall rollback reload failed' >&2
+    if [ "$was_active" = 0 ]; then
+        "$XRAY_INIT" stop || :
+        "$XRAY_INIT" disable || :
+        if [ -x "$ROUTE" ]; then "$ROUTE" stop || :; "$ROUTE" disable || :; fi
+    fi
+    restore "$XRAY_UCI" uci
+    restore "$CONFIG" config
+    restore "$ROUTE" route
+    if [ "$was_active" = 1 ]; then "$XRAY_INIT" restart || :; fi
+    fail 'applying configuration failed; previous files restored'
+}
+
+activate() {
+    mkdir -p "$STATE" || return 1
+    install_file "$work/config.json" "$CONFIG" 600 || return 1
+    install_file "$work/uci.new" "$XRAY_UCI" 600 || return 1
+    install_file "$work/route.new" "$ROUTE" 755 || return 1
+    install_file "$work/firewall.new" "$FIREWALL" 644 || return 1
+    fw4 check || return 1
+    "$ROUTE" start && "$ROUTE" enable || return 1
+    if "$XRAY_INIT" running; then
+        "$XRAY_INIT" restart || return 1
+    else
+        "$XRAY_INIT" start || return 1
+    fi
+    wait_for_xray && "$XRAY_INIT" enable && fw4 reload
+}
+
+trap rollback INT TERM
+activate || rollback
+printf '%s\n' "Xray LAN interception enabled on $lan_device"
