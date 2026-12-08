@@ -19,7 +19,8 @@ usage() {
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
 Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip:de.
-A profile is a one-line vless:// XHTTP link. '-' reads it from standard input.
+A profile contains vless:// XHTTP links, one per line. '-' reads from standard input.
+Two or more distinct profiles are used in round-robin order for matching traffic.
 Without --profile, the existing managed profile is reused.
 check installs missing dependencies and validates without activating the proxy.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
@@ -329,7 +330,7 @@ function make_proxy(link) {
             stream.realitySettings.mldsa65Verify = params.pqv;
     }
     return {
-        tag: 'proxy', protocol: 'vless', streamSettings: stream,
+        protocol: 'vless', streamSettings: stream,
         settings: { vnext: [{ address: host, port,
             users: [{ id: match_uri[1], encryption: params.encryption || 'none' }] }] }
     };
@@ -340,14 +341,39 @@ function valid_domain(host) {
         match(host, /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/);
 }
 
-let link = readfile(ARGV[0]);
-let proxy;
-if (link != null) {
-    proxy = make_proxy(link);
+function proxy_tag(index) {
+    return index == 0 ? 'proxy' : 'proxy-' + (index + 1);
+}
+
+let profile_text = readfile(ARGV[0]);
+let proxies = [];
+if (profile_text != null) {
+    let seen_profiles = {};
+    let profile_line = 0;
+    for (let line in split(profile_text, '\n')) {
+        profile_line++;
+        let link = trim(line);
+        if (!link) continue;
+        profile_source = ARGV[4] + ':' + profile_line;
+        let proxy = make_proxy(link);
+        let signature = sprintf('%J', proxy);
+        if (seen_profiles[signature]) continue;
+        seen_profiles[signature] = true;
+        proxy.tag = proxy_tag(length(proxies));
+        push(proxies, proxy);
+    }
+    profile_source = ARGV[4];
+    check(length(proxies), 'expected at least one VLESS link');
 } else {
-    try { proxy = json(readfile(ARGV[2])).outbounds[1]; }
+    let saved_outbounds;
+    try { saved_outbounds = json(readfile(ARGV[2])).outbounds; }
     catch (e) { check(false, 'unable to read the saved VLESS profile'); }
-    check(proxy?.tag == 'proxy' && proxy.protocol == 'vless', 'managed VLESS profile missing');
+    check(type(saved_outbounds) == 'array' && length(saved_outbounds) > 1, 'managed VLESS profile missing');
+    proxies = slice(saved_outbounds, 1);
+    for (let i = 0; i < length(proxies); i++) {
+        let proxy = proxies[i];
+        check(proxy?.tag == proxy_tag(i) && proxy.protocol == 'vless', 'invalid saved VLESS outbound');
+    }
 }
 profile_source = null;
 
@@ -376,8 +402,18 @@ for (let line in split(rules_text, '\n')) {
     push(destination, rule);
 }
 let rules = [];
-if (length(domains)) push(rules, { type: 'field', domain: domains, outboundTag: 'proxy' });
-if (length(addresses)) push(rules, { type: 'field', ip: addresses, outboundTag: 'proxy' });
+let routing = { domainStrategy: 'AsIs', rules };
+let target = { outboundTag: 'proxy' };
+if (length(proxies) > 1) {
+    target = { balancerTag: 'proxy-balancer' };
+    routing.balancers = [{
+        tag: target.balancerTag,
+        selector: ['proxy'],
+        strategy: { type: 'roundRobin' }
+    }];
+}
+if (length(domains)) push(rules, { type: 'field', domain: domains, ...target });
+if (length(addresses)) push(rules, { type: 'field', ip: addresses, ...target });
 print(sprintf('%J\n', {
     log: { loglevel: 'warning' },
     inbounds: [{
@@ -386,8 +422,8 @@ print(sprintf('%J\n', {
         sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true },
         streamSettings: { sockopt: { tproxy: 'tproxy' } }
     }],
-    outbounds: [{ tag: 'direct', protocol: 'freedom' }, proxy],
-    routing: { domainStrategy: 'AsIs', rules }
+    outbounds: [{ tag: 'direct', protocol: 'freedom' }, ...proxies],
+    routing
 }));
 UCODE
 
