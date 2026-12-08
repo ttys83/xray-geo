@@ -3,9 +3,13 @@
 set -eu
 umask 077
 
-VERSION=1.0.0
+VERSION=1.1.0
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
+COMMAND=/usr/bin/xray-geo
+PACKAGES=$STATE/installed-packages
+UCI_BACKUP=$STATE/xray.uci-before
+BOOT_BACKUP=$STATE/xray.boot-before
 ASSETS=/usr/share/xray
 FIREWALL=/etc/nftables.d/95-xray-geo.nft
 ROUTE=/etc/init.d/xray-geo-route
@@ -16,7 +20,7 @@ PORT=12347
 fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
     printf 'Usage: %s check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
-    printf '       %s geo-version|geo-update|status|show-config|disable\n' "${0##*/}"
+    printf '       %s geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
     printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
@@ -28,7 +32,102 @@ check installs missing dependencies and validates without activating the proxy.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
 geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
 show-config prints the JSON file used by the running managed Xray, including credentials.
+uninstall removes xray-geo, its saved configuration and rules, and tracked dependencies.
 HELP
+}
+
+install_missing_packages() {
+    local package count=$#
+    # Keep existing packages in their original APK world state.
+    while [ "$count" -gt 0 ]; do
+        package=$1
+        shift
+        count=$((count - 1))
+        apk info -e "$package" >/dev/null 2>&1 || set -- "$@" "$package"
+    done
+    [ "$#" -gt 0 ] || return 0
+
+    # Record the candidates before APK runs, so a failed add can be cleaned up.
+    mkdir -p "$STATE"
+    {
+        if [ -f "$PACKAGES" ]; then cat "$PACKAGES"; fi
+        printf '%s\n' "$@"
+    } > "$work/packages"
+    sort -u "$work/packages" > "$PACKAGES.new"
+    mv -f "$PACKAGES.new" "$PACKAGES"
+    apk add "$@" || fail 'could not install missing packages'
+}
+
+remove_firewall() {
+    [ -f "$FIREWALL" ] || return 0
+    mv "$FIREWALL" "$work/firewall"
+    if ! fw4 reload; then
+        mv "$work/firewall" "$FIREWALL"
+        fw4 reload || :
+        fail 'firewall reload failed; previous include restored'
+    fi
+}
+
+uninstall() {
+    local package managed=0 legacy=0
+    set --
+    if [ -f "$PACKAGES" ]; then
+        command -v apk >/dev/null || fail 'APK is required to remove tracked packages'
+        while IFS= read -r package; do
+            case "$package" in
+                xray-core|v2ray-geoip|v2ray-geosite|ip-full|kmod-nft-tproxy)
+                    set -- "$@" "$package" ;;
+                *) fail "invalid entry in $PACKAGES" ;;
+            esac
+        done < "$PACKAGES"
+    fi
+
+    if [ -f "$CONFIG" ] || [ -f "$UCI_BACKUP" ]; then
+        if [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]; then
+            managed=1
+            [ -f "$UCI_BACKUP" ] || legacy=1
+        elif [ -f "$UCI_BACKUP" ] && cmp -s "$XRAY_UCI" "$UCI_BACKUP"; then
+            # The original config may already be restored after an interrupted uninstall.
+            :
+        elif [ -e "$XRAY_UCI" ]; then
+            fail "$XRAY_UCI no longer uses the managed configuration; resolve it before uninstalling"
+        fi
+    fi
+
+    # Ignore termination while moving the include and reloading the firewall.
+    trap '' HUP INT TERM
+    remove_firewall
+    if [ -x "$ROUTE" ]; then
+        "$ROUTE" stop
+        "$ROUTE" disable
+    fi
+    if [ "$managed" = 1 ] && [ -x "$XRAY_INIT" ]; then
+        if "$XRAY_INIT" running; then "$XRAY_INIT" stop; fi
+        "$XRAY_INIT" disable
+    fi
+    if [ -f "$UCI_BACKUP" ]; then
+        if [ "$managed" = 1 ]; then
+            cp -p "$UCI_BACKUP" "$XRAY_UCI.new"
+            mv -f "$XRAY_UCI.new" "$XRAY_UCI"
+        fi
+        if [ "$(cat "$BOOT_BACKUP")" = enabled ] && [ -x "$XRAY_INIT" ]; then
+            "$XRAY_INIT" enable
+        fi
+    elif [ "$legacy" = 1 ]; then
+        rm -f "$XRAY_UCI"
+        printf '%s\n' 'xray-geo: previous Xray configuration was not recorded; removed the managed configuration' >&2
+    fi
+    if [ "$#" -gt 0 ]; then
+        apk del "$@" || fail 'could not remove tracked packages; rerun uninstall to retry'
+    fi
+    if [ "$legacy" = 1 ]; then
+        printf '%s\n' 'xray-geo: packages from before ownership tracking were kept' >&2
+    fi
+    rm -f "$ROUTE" "$CONFIG" "$STATE/rules.txt"
+    rm -f "$PACKAGES" "$PACKAGES.new" "$UCI_BACKUP" "$UCI_BACKUP.new" "$BOOT_BACKUP"
+    rmdir "$STATE" 2>/dev/null || :
+    rm -f "$COMMAND"
+    printf '%s\n' 'xray-geo removed'
 }
 
 geo_package_version() {
@@ -128,13 +227,7 @@ geo_update() {
     done
 
     apk --timeout 15 update || fail 'could not refresh all APK indexes'
-    set --
-    for package in v2ray-geoip v2ray-geosite; do
-        apk info -e "$package" >/dev/null 2>&1 || set -- "$@" "$package"
-    done
-    if [ "$#" -gt 0 ]; then
-        apk add "$@" || fail 'could not install missing geodata packages'
-    fi
+    install_missing_packages v2ray-geoip v2ray-geosite
     apk upgrade v2ray-geoip v2ray-geosite || fail 'could not upgrade geodata packages'
     repair_missing_geodata
 
@@ -158,7 +251,7 @@ case "$action" in
         printf 'xray-geo %s\n' "$VERSION"
         exit
         ;;
-    check|apply|geo-version|geo-update|status|show-config|disable) ;;
+    check|apply|geo-version|geo-update|status|show-config|disable|uninstall) ;;
     *) usage; exit 1 ;;
 esac
 rules=$STATE/rules.txt
@@ -225,6 +318,11 @@ fi
 
 work=$(mktemp -d /tmp/xray-geo.XXXXXX)
 
+if [ "$action" = uninstall ]; then
+    uninstall
+    exit
+fi
+
 if [ "$action" = geo-update ]; then
     geo_update
     exit
@@ -233,14 +331,7 @@ fi
 if [ "$action" = disable ]; then
     [ -f "$CONFIG" ] || fail 'no managed Xray configuration found'
     [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
-    if [ -f "$FIREWALL" ]; then
-        mv "$FIREWALL" "$work/firewall"
-        if ! fw4 reload; then
-            mv "$work/firewall" "$FIREWALL"
-            fw4 reload || :
-            fail 'firewall reload failed; previous include restored'
-        fi
-    fi
+    remove_firewall
     "$ROUTE" disable
     "$ROUTE" stop
     "$XRAY_INIT" disable
@@ -278,7 +369,7 @@ apk info -e ip-full >/dev/null 2>&1 || set -- "$@" ip-full
 apk info -e kmod-nft-tproxy >/dev/null 2>&1 || set -- "$@" kmod-nft-tproxy
 if [ "$#" -gt 0 ]; then
     apk update
-    apk add "$@"
+    install_missing_packages "$@"
 fi
 # apk add leaves installed packages alone even when a managed asset was deleted.
 repair_missing_geodata
@@ -467,11 +558,17 @@ if [ "$action" = check ]; then
     exit
 fi
 
+boot_state=disabled
+if "$XRAY_INIT" enabled; then boot_state=enabled; fi
 if [ -f "$CONFIG" ]; then
     [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
 else
     [ "$(uci -q get xray.enabled.enabled || :)" = 0 ] && ! "$XRAY_INIT" running || fail 'an existing Xray service is configured; review it before applying'
     [ ! -e "$FIREWALL" ] && [ ! -e "$ROUTE" ] || fail 'managed firewall or routing path already exists'
+    mkdir -p "$STATE"
+    printf '%s\n' "$boot_state" > "$BOOT_BACKUP"
+    cp -p "$XRAY_UCI" "$UCI_BACKUP.new"
+    mv -f "$UCI_BACKUP.new" "$UCI_BACKUP"
 fi
 
 cat > "$work/firewall.new" <<NFT
@@ -525,8 +622,11 @@ start() {
 
 stop() {
     if has_rule; then
+        if ip -4 route show table "$route_table" 2>/dev/null |
+            grep -Eq '^local (default|0\.0\.0\.0/0) dev lo([[:space:]]|$)'; then
+            ip -4 route del local 0.0.0.0/0 dev lo table "$route_table" || return 1
+        fi
         ip -4 rule del pref "$priority" iif "$lan_device" fwmark "$mark/$mark" table "$route_table" || return 1
-        ip -4 route del local 0.0.0.0/0 dev lo table "$route_table"
     fi
 }
 ROUTE_SCRIPT
@@ -569,6 +669,7 @@ rollback() {
         if [ -x "$ROUTE" ]; then "$ROUTE" stop || :; "$ROUTE" disable || :; fi
     fi
     restore "$XRAY_UCI" uci
+    if [ "$boot_state" = enabled ]; then "$XRAY_INIT" enable || :; fi
     restore "$CONFIG" config
     restore "$ROUTE" route
     if [ "$was_active" = 1 ]; then "$XRAY_INIT" restart || :; fi

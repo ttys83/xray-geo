@@ -22,7 +22,8 @@ url=https://raw.githubusercontent.com/ttys83/xray-geo/$ref/xray-geo.sh
 [ ! -d "$destination" ] || fail "$destination is a directory"
 
 tmp=$(mktemp /usr/bin/.xray-geo.XXXXXX)
-trap 'rm -f "$tmp"' EXIT
+lock=
+trap 'rm -f "$tmp"; if [ -n "$lock" ]; then rmdir "$lock"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 wget -O "$tmp" "$url" || fail 'download failed'
@@ -42,6 +43,10 @@ if [ -n "$requested_version" ] && [ "$version" != "$requested_version" ]; then
     fail "requested version $requested_version, downloaded $version"
 fi
 chmod 755 "$tmp"
+install_lock=/var/lock/xray-geo.lock
+mkdir -p /var/lock
+mkdir "$install_lock" 2>/dev/null || fail "another invocation holds $install_lock"
+lock=$install_lock
 mv -f "$tmp" "$destination"
 
 printf 'Installed xray-geo %s to %s. Run xray-geo --help.\n' "$version" "$destination"
