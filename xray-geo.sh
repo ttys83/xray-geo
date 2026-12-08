@@ -3,6 +3,7 @@
 set -eu
 umask 077
 
+VERSION=1.0.0
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 ASSETS=/usr/share/xray
@@ -16,6 +17,7 @@ fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
     printf 'Usage: %s check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
     printf '       %s geo-version|geo-update|status|disable\n' "${0##*/}"
+    printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
 Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip:de.
@@ -150,6 +152,11 @@ action=$1
 shift
 case "$action" in
     -h|--help) usage; exit ;;
+    --version)
+        [ "$#" -eq 0 ] || fail '--version takes no arguments'
+        printf 'xray-geo %s\n' "$VERSION"
+        exit
+        ;;
     check|apply|geo-version|geo-update|status|disable) ;;
     *) usage; exit 1 ;;
 esac
