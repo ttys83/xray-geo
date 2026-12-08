@@ -31,7 +31,7 @@ Without --profile, the existing managed profile is reused.
 check installs missing dependencies and validates without activating the proxy.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
 geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
-show-config prints the JSON file used by the running managed Xray, including credentials.
+show-config prints formatted JSON for the running managed Xray, including credentials.
 uninstall removes xray-geo, its saved configuration and rules, and tracked dependencies.
 HELP
 }
@@ -312,7 +312,11 @@ if [ "$action" = show-config ]; then
     expected=$(printf '%s\n' /usr/bin/xray run -config "$CONFIG" -format json)
     [ "$args" = "$expected" ] || fail 'the running Xray service does not use the managed configuration'
     [ -f "$CONFIG" ] && [ -r "$CONFIG" ] || fail "$CONFIG: cannot read the configuration file"
-    cat "$CONFIG"
+    ucode -S - "$CONFIG" 2>/dev/null <<'UCODE' || fail "$CONFIG: could not format the configuration as JSON"
+import { readfile } from 'fs';
+
+printf('%.2J\n', json(readfile(ARGV[0])));
+UCODE
     exit
 fi
 
