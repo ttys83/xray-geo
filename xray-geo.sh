@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.2.0
+VERSION=1.3.0
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 COMMAND=/usr/bin/xray-geo
@@ -20,7 +20,7 @@ PORT=12347
 fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
     printf 'Usage: %s check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
-    printf '       %s geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
+    printf '       %s update|geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
     printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
@@ -29,7 +29,8 @@ A profile contains vless:// XHTTP links, one per line. '-' reads from standard i
 Two or more distinct profiles are used in round-robin order for matching traffic.
 Without --profile, the existing managed profile is reused.
 check installs missing dependencies and validates without activating the proxy.
-It also reports whether a newer xray-geo version is available on GitHub.
+It also checks GitHub and offers to install a newer version in an interactive terminal.
+update installs a newer xray-geo script from GitHub.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
 geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
 show-config prints formatted JSON for the running managed Xray, including credentials.
@@ -131,21 +132,25 @@ uninstall() {
     printf '%s\n' 'xray-geo removed'
 }
 
-check_script_version() {
-    local url=https://raw.githubusercontent.com/ttys83/xray-geo/main/xray-geo.sh
-
-    if wget -q -T 5 -O "$work/github-script" "$url" 2>/dev/null &&
-       LC_ALL=C awk -v installed="$VERSION" '
+read_script_version() {
+    LC_ALL=C awk '
         /^VERSION=/ {
             count++
-            available = substr($0, length("VERSION=") + 1)
+            version = substr($0, length("VERSION=") + 1)
         }
         END {
             number = "(0|[1-9][0-9]*)"
-            if (count != 1 || available !~ ("^" number "[.]" number "[.]" number "$")) exit 1
+            if (count != 1 || version !~ ("^" number "[.]" number "[.]" number "$")) exit 1
+            print version
+        }
+    ' "$1"
+}
+
+compare_script_versions() {
+    LC_ALL=C awk -v installed="$1" -v available="$2" '
+        BEGIN {
             split(installed, current, ".")
             split(available, remote, ".")
-            result = "up to date"
             for (i = 1; i <= 3; i++) {
                 # Compare digit strings without losing precision on long components.
                 if (("v" current[i]) == ("v" remote[i])) continue
@@ -153,15 +158,64 @@ check_script_version() {
                     newer = length(remote[i]) > length(current[i])
                 else
                     newer = ("v" remote[i]) > ("v" current[i])
-                result = newer ? "update available" : "installed version is newer"
-                break
+                print newer ? "<" : ">"
+                exit
             }
-            printf "xray-geo: installed %s; GitHub %s; %s\n", installed, available, result
+            print "="
         }
-    ' "$work/github-script"; then
+    '
+}
+
+install_script_update() (
+    candidate=$1
+    version=$2
+    [ "$(head -n 1 "$candidate")" = '#!/bin/sh' ] && sh -n "$candidate" ||
+        fail 'downloaded file is not a valid shell script'
+    [ ! -d "$COMMAND" ] || fail "$COMMAND is a directory"
+
+    # Stage beside the installed script so the final rename is atomic.
+    staged=$(mktemp "${COMMAND%/*}/.xray-geo.XXXXXX") || fail 'could not stage the script update'
+    trap 'rm -f "$staged"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cp "$candidate" "$staged" && chmod 755 "$staged" && mv -f "$staged" "$COMMAND" ||
+        fail 'could not replace the installed script'
+    printf 'Updated xray-geo to %s\n' "$version"
+)
+
+script_update() {
+    local url=https://raw.githubusercontent.com/ttys83/xray-geo/main/xray-geo.sh
+    local candidate=$work/github-script installed available relation result answer
+
+    installed=$(read_script_version "$COMMAND" 2>/dev/null) || installed=$VERSION
+    if ! wget -q -T 5 -O "$candidate" "$url" 2>/dev/null ||
+       ! available=$(read_script_version "$candidate"); then
+        [ "$action" = check ] || fail 'could not get the script version from GitHub'
+        printf 'xray-geo: installed %s; GitHub version unavailable\n' "$installed" >&2
         return 0
     fi
-    printf 'xray-geo: installed %s; GitHub version unavailable\n' "$VERSION" >&2
+
+    relation=$(compare_script_versions "$installed" "$available")
+    case "$relation" in
+        '<') result='update available' ;;
+        '=') result='up to date' ;;
+        '>') result='installed version is newer' ;;
+    esac
+    printf 'xray-geo: installed %s; GitHub %s; %s\n' "$installed" "$available" "$result"
+    [ "$relation" = '<' ] || return 0
+
+    if [ "$action" = check ]; then
+        if [ "$profile" = - ] || [ ! -t 0 ] || [ ! -t 2 ]; then
+            printf '%s\n' 'Run xray-geo update to install the new version.'
+            return 0
+        fi
+        printf 'Update xray-geo to %s? [y/N] ' "$available" >&2
+        IFS= read -r answer || return 0
+        case "$answer" in
+            y|Y|yes|YES|Yes) ;;
+            *) return 0 ;;
+        esac
+    fi
+    install_script_update "$candidate" "$available"
 }
 
 geo_package_version() {
@@ -285,7 +339,7 @@ case "$action" in
         printf 'xray-geo %s\n' "$VERSION"
         exit
         ;;
-    check|apply|geo-version|geo-update|status|show-config|disable|uninstall) ;;
+    check|apply|update|geo-version|geo-update|status|show-config|disable|uninstall) ;;
     *) usage; exit 1 ;;
 esac
 rules=$STATE/rules.txt
@@ -355,6 +409,11 @@ UCODE
 fi
 
 work=$(mktemp -d /tmp/xray-geo.XXXXXX)
+
+if [ "$action" = update ]; then
+    script_update
+    exit
+fi
 
 if [ "$action" = uninstall ]; then
     uninstall
@@ -592,9 +651,10 @@ if ! test_xray_config "$work/config.json"; then
 fi
 if [ "$action" = check ]; then
     printf '%s\n' 'Xray profile and geo rules validated'
-    check_script_version
-    geo_versions
-    exit
+    result=0
+    geo_versions || result=$?
+    script_update
+    exit "$result"
 fi
 
 boot_state=disabled
