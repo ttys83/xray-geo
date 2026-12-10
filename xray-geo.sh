@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.1.0
+VERSION=1.1.1
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 COMMAND=/usr/bin/xray-geo

@@ -2,6 +2,7 @@
 set -eu
 
 destination=/usr/bin/xray-geo
+rules=/etc/xray-geo/rules.txt
 version_pattern='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
 
 fail() { printf 'xray-geo: %s\n' "$*" >&2; exit 1; }
@@ -47,6 +48,14 @@ install_lock=/var/lock/xray-geo.lock
 mkdir -p /var/lock
 mkdir "$install_lock" 2>/dev/null || fail "another invocation holds $install_lock"
 lock=$install_lock
+if [ ! -f "$rules" ]; then
+    [ ! -e "$rules" ] && [ ! -L "$rules" ] || fail "$rules is not a regular file"
+    (
+        umask 077
+        set -C
+        mkdir -p "${rules%/*}" && : > "$rules"
+    ) || fail "could not create $rules"
+fi
 mv -f "$tmp" "$destination"
 
 printf 'Installed xray-geo %s to %s. Run xray-geo --help.\n' "$version" "$destination"
