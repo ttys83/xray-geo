@@ -258,7 +258,7 @@ geo_version() {
         /^    [^[:space:]]/ && $1 != "lib/apk/db/installed" { found = 1 }
         END { exit !found }'; then
         printf '%s: installed %s; repository version unavailable\n' "$name" "$version"
-        return
+        return 2
     fi
 
     comparison=$(apk version "$package" 2>/dev/null | awk -v name="$package-$version" '$1 == name { print $2, $3; exit }')
@@ -268,16 +268,28 @@ geo_version() {
         '<') result='update available' ;;
         '=') result='up to date' ;;
         '>') result='installed version is newer' ;;
-        *) printf '%s: installed %s; repository version unavailable\n' "$name" "$version"; return ;;
+        *) printf '%s: installed %s; repository version unavailable\n' "$name" "$version"; return 2 ;;
     esac
     printf '%s: installed %s; repository %s; %s\n' "$name" "$version" "$available" "$result"
 }
 
 geo_versions() {
-    local result=0
-    geo_version GeoIP "$ASSETS/geoip.dat" v2ray-geoip || result=1
-    geo_version GeoSite "$ASSETS/geosite.dat" v2ray-geosite || result=1
-    return "$result"
+    local geoip geosite geoip_status=0 geosite_status=0
+    geoip=$(geo_version GeoIP "$ASSETS/geoip.dat" v2ray-geoip) || geoip_status=$?
+    geosite=$(geo_version GeoSite "$ASSETS/geosite.dat" v2ray-geosite) || geosite_status=$?
+
+    # Status 2 means the installed version is known but the repository version is missing.
+    if [ "${1:-}" = refresh-if-missing ] && { [ "$geoip_status" = 2 ] || [ "$geosite_status" = 2 ]; }; then
+        if ! apk --timeout 15 update >&2; then
+            printf '%s\n' 'xray-geo: could not refresh all APK indexes; checking available versions' >&2
+        fi
+        geo_versions
+        return $?
+    fi
+
+    if [ -n "$geoip" ]; then printf '%s\n' "$geoip"; fi
+    if [ -n "$geosite" ]; then printf '%s\n' "$geosite"; fi
+    [ "$geoip_status" != 1 ] && [ "$geosite_status" != 1 ]
 }
 
 repair_missing_geodata() {
@@ -652,7 +664,7 @@ fi
 if [ "$action" = check ]; then
     printf '%s\n' 'Xray profile and geo rules validated'
     result=0
-    geo_versions || result=$?
+    geo_versions refresh-if-missing || result=$?
     script_update
     exit "$result"
 fi
