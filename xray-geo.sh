@@ -1,11 +1,12 @@
 #!/bin/sh
-# OpenWrt 25.12 / IPv4 transparent LAN proxy.
+# OpenWrt 25.12 / transparent and SOCKS LAN proxy.
 set -eu
 umask 077
 
-VERSION=1.3.0
+VERSION=1.4.0
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
+MODE=$STATE/mode
 COMMAND=/usr/bin/xray-geo
 PACKAGES=$STATE/installed-packages
 UCI_BACKUP=$STATE/xray.uci-before
@@ -16,10 +17,12 @@ ROUTE=/etc/init.d/xray-geo-route
 XRAY_INIT=/etc/init.d/xray
 XRAY_UCI=/etc/config/xray
 PORT=12347
+SOCKS_PORT=1080
 
 fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
-    printf 'Usage: %s check|apply [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
+    printf 'Usage: %s check|apply [--mode transparent|proxy] [--socks-port PORT]\n' "${0##*/}"
+    printf '       %s             [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
     printf '       %s update|geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
     printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
@@ -28,6 +31,8 @@ Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip
 A profile contains vless:// XHTTP links, one per line. '-' reads from standard input.
 Two or more distinct profiles are used in round-robin order for matching traffic.
 Without --profile, the existing managed profile is reused.
+Without --mode, reuse the last applied mode (initially transparent).
+proxy serves TCP SOCKS5 on the LAN IPv4 address, port 1080 by default.
 check installs missing dependencies and validates without activating the proxy.
 It also checks GitHub and offers to install a newer version in an interactive terminal.
 update installs a newer xray-geo script from GitHub.
@@ -70,6 +75,54 @@ remove_firewall() {
     fi
 }
 
+remove_route() {
+    [ ! -x "$ROUTE" ] || { "$ROUTE" stop && "$ROUTE" disable; }
+}
+
+stop_xray_process() {
+    local service command pid attempt=0
+    service=$(ubus call service list '{"name":"xray"}') || return 1
+    command=$(jsonfilter -s "$service" -e '@.xray.instances.xray.command[*]' || :)
+    [ -n "$command" ] || return 0
+    [ "$command" = "$(managed_xray_command)" ] || return 1
+    pid=$(jsonfilter -s "$service" -e '@.xray.instances.xray.pid' || :)
+    "$XRAY_INIT" stop || return 1
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$pid" -gt 1 ] || return 0
+    while kill -0 "$pid" 2>/dev/null; do
+        [ "$attempt" -lt 15 ] || return 1
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+}
+
+stop_xray() {
+    stop_xray_process || return 1
+    "$XRAY_INIT" disable
+}
+
+deactivate() {
+    local stop_service=$1
+    # Keep the LAN access rule in place until any managed SOCKS listener is closed.
+    if [ "$stop_service" = 1 ] &&
+       [ "$(jsonfilter -i "$CONFIG" -e '@.inbounds[0].protocol' 2>/dev/null || :)" = socks ]; then
+        stop_xray || fail 'could not stop managed Xray'
+        stop_service=0
+    fi
+    remove_firewall
+    remove_route || fail 'could not remove managed policy routing'
+    if [ "$stop_service" = 1 ]; then stop_xray || fail 'could not stop managed Xray'; fi
+}
+
+saved_mode() {
+    local saved=transparent
+    if [ -f "$MODE" ]; then saved=$(cat "$MODE") || return 1; fi
+    case "$saved" in
+        transparent|proxy) printf '%s\n' "$saved" ;;
+        *) fail "$MODE: invalid saved mode" ;;
+    esac
+}
+
 uninstall() {
     local package managed=0 legacy=0
     set --
@@ -96,17 +149,9 @@ uninstall() {
         fi
     fi
 
-    # Ignore termination while moving the include and reloading the firewall.
+    # Finish deactivation even if the SSH session is interrupted.
     trap '' HUP INT TERM
-    remove_firewall
-    if [ -x "$ROUTE" ]; then
-        "$ROUTE" stop
-        "$ROUTE" disable
-    fi
-    if [ "$managed" = 1 ] && [ -x "$XRAY_INIT" ]; then
-        if "$XRAY_INIT" running; then "$XRAY_INIT" stop; fi
-        "$XRAY_INIT" disable
-    fi
+    if [ "$managed" = 1 ] && [ -x "$XRAY_INIT" ]; then deactivate 1; else deactivate 0; fi
     if [ -f "$UCI_BACKUP" ]; then
         if [ "$managed" = 1 ]; then
             cp -p "$UCI_BACKUP" "$XRAY_UCI.new"
@@ -125,7 +170,7 @@ uninstall() {
     if [ "$legacy" = 1 ]; then
         printf '%s\n' 'xray-geo: packages from before ownership tracking were kept' >&2
     fi
-    rm -f "$ROUTE" "$CONFIG" "$STATE/rules.txt"
+    rm -f "$ROUTE" "$CONFIG" "$MODE" "$STATE/rules.txt"
     rm -f "$PACKAGES" "$PACKAGES.new" "$UCI_BACKUP" "$UCI_BACKUP.new" "$BOOT_BACKUP"
     rmdir "$STATE" 2>/dev/null || :
     rm -f "$COMMAND"
@@ -302,21 +347,134 @@ test_xray_config() {
     XRAY_LOCATION_ASSET="$ASSETS" xray run -test -config "$1" > "$work/xray-test.log" 2>&1
 }
 
+managed_xray_command() {
+    printf '%s\n' /usr/bin/xray run -config "$CONFIG" -format json
+}
+
+managed_xray_pid() {
+    local service args pid
+    service=$(ubus call service list '{"name":"xray"}') || return 1
+    [ "$(jsonfilter -s "$service" -e '@.xray.instances.xray.running')" = true ] || return 1
+    args=$(jsonfilter -s "$service" -e '@.xray.instances.xray.command[*]') || return 1
+    [ "$args" = "$(managed_xray_command)" ] || return 1
+    pid=$(jsonfilter -s "$service" -e '@.xray.instances.xray.pid') || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$pid"
+}
+
+read_listener() {
+    local protocol
+    protocol=$(jsonfilter -i "$CONFIG" -e '@.inbounds[0].protocol') || return 1
+    listener_address=$(jsonfilter -i "$CONFIG" -e '@.inbounds[0].listen') || return 1
+    listener_port=$(jsonfilter -i "$CONFIG" -e '@.inbounds[0].port') || return 1
+    case "$protocol" in
+        dokodemo-door) listener_mode=transparent ;;
+        socks) listener_mode=proxy ;;
+        *) return 1 ;;
+    esac
+    case "$listener_port" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#listener_port}" -le 5 ] || return 1
+    # /proc/net/tcp prints IPv4 addresses in native word order.
+    listener_socket=$(awk -v address="$listener_address" -v port="$listener_port" \
+        -v byte_order="$(dd if=/proc/$$/exe bs=1 skip=5 count=1 2>/dev/null)" 'BEGIN {
+        if (split(address, octet, /\./) != 4 || port < 1 || port > 65535) exit 1
+        for (i = 1; i <= 4; i++)
+            if (octet[i] !~ /^[0-9]+$/ || octet[i] > 255) exit 1
+        if (byte_order == "\001")
+            printf "%02X%02X%02X%02X:%04X", octet[4], octet[3], octet[2], octet[1], port
+        else
+            printf "%02X%02X%02X%02X:%04X", octet[1], octet[2], octet[3], octet[4], port
+    }')
+}
+
+xray_listening() {
+    local pid sockets
+    pid=$(managed_xray_pid) || return 1
+    sockets=$(awk -v address="$listener_socket" '$2 == address && $4 == "0A" { print $10 }' /proc/net/tcp) || return 1
+    [ -n "$sockets" ] || return 1
+    ls -l "/proc/$pid/fd" 2>/dev/null | awk -v sockets="$sockets" '
+        BEGIN { split(sockets, inode, "\n"); for (i in inode) expected["socket:[" inode[i] "]"] = 1 }
+        $NF in expected { found = 1; exit }
+        END { exit !found }'
+}
+
 wait_for_xray() {
-    local attempt=0 port_hex
-    port_hex=$(printf '%04X' "$PORT")
+    local attempt=0 listener_address listener_port listener_mode listener_socket
+    read_listener || return 1
     while [ "$attempt" -lt 15 ]; do
-        if awk -v port="$port_hex" '$2 == "0100007F:" port && $4 == "0A" { found = 1 } END { exit !found }' /proc/net/tcp; then
-            return 0
-        fi
+        if xray_listening; then return 0; fi
         attempt=$((attempt + 1))
         sleep 1
     done
     return 1
 }
 
+route_device() {
+    sed -n "s/^lan_device='\([a-zA-Z0-9_.-][a-zA-Z0-9_.-]*\)'$/\1/p" "$ROUTE"
+}
+
+route_running() {
+    local device
+    [ -x "$ROUTE" ] || return 1
+    device=$(route_device) || return 1
+    [ -n "$device" ] || return 1
+    ip -4 rule show pref 90 | awk -v device="$device" '
+        index($0, " iif " device " ") && / fwmark 0x40000000\/0x40000000 / &&
+        /lookup 190([[:space:]]|$)/ { found = 1 }
+        END { exit !found }'
+}
+
+socks_guard_loaded() {
+    local rule
+    rule=$(sed -n 's/^ *\(iifname != .* tcp dport [0-9][0-9]*\) counter drop$/\1/p' "$FIREWALL") || return 1
+    [ -n "$rule" ] || return 1
+    /usr/sbin/nft -n list chain inet fw4 xray_geo_socks_input | awk -v rule="$rule" '
+        index($0, rule " counter ") && $NF == "drop" { found = 1 }
+        END { exit !found }'
+}
+
+tproxy_state() {
+    local table
+    table=$(/usr/sbin/nft -j list table inet fw4) || return 1
+    # fw4 can leave the prerouting chain in place after flushing its rules.
+    if printf '%s\n' "$table" | jsonfilter \
+        -e '@.nftables[@.rule.chain="xray_geo_prerouting"].rule.expr[*].tproxy' >/dev/null; then
+        printf '%s\n' present
+    else
+        printf '%s\n' absent
+    fi
+}
+
+status() {
+    local selected listener_address listener_port listener_mode listener_socket tproxy
+    selected=$(saved_mode) || exit 1
+    if [ ! -x "$XRAY_INIT" ] || ! "$XRAY_INIT" running; then
+        printf 'Xray disabled (saved mode: %s)\n' "$selected"
+        if [ -f "$FIREWALL" ] || route_running; then fail 'managed firewall or routing remains active'; fi
+        return
+    fi
+    managed_xray_pid >/dev/null || fail 'the running Xray service does not use the managed configuration'
+    read_listener || fail 'could not read the managed Xray listener'
+    printf 'Xray mode: %s\n' "$listener_mode"
+    [ "$listener_mode" = "$selected" ] || fail "the active mode differs from the saved mode ($selected)"
+    xray_listening || fail "Xray is not listening on $listener_address:$listener_port"
+    tproxy=$(tproxy_state) || fail 'could not inspect LAN interception rules'
+    if [ "$listener_mode" = proxy ]; then
+        printf 'SOCKS5: %s:%s\n' "$listener_address" "$listener_port"
+        socks_guard_loaded || fail 'SOCKS LAN access rule missing'
+        if [ "$tproxy" = present ] || route_running; then
+            fail 'managed LAN interception remains active'
+        fi
+    else
+        [ "$tproxy" = present ] || fail 'LAN interception rule missing'
+        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting || fail 'could not list LAN interception chain'
+        route_running || fail 'managed policy routing missing'
+        ip -4 rule show pref 90
+    fi
+}
+
 geo_update() {
-    local package file resolved
+    local package file resolved listener_address listener_port listener_mode listener_socket
     command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
     for package in v2ray-geoip v2ray-geosite; do
         file=$ASSETS/${package#v2ray-}.dat
@@ -334,6 +492,11 @@ geo_update() {
     if [ -f "$CONFIG" ] && [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]; then
         test_xray_config "$CONFIG" || fail 'geodata packages updated; Xray configuration validation failed and the service was not restarted'
         if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" running; then
+            managed_xray_pid >/dev/null || fail 'geodata packages updated; running Xray is not managed by xray-geo'
+            read_listener || fail 'geodata packages updated; could not read the managed Xray listener'
+            if [ "$listener_mode" = proxy ]; then
+                socks_guard_loaded || fail 'geodata packages updated; SOCKS LAN access rule missing'
+            fi
             "$XRAY_INIT" restart && wait_for_xray || fail 'geodata packages updated; Xray did not resume listening after restart'
             printf '%s\n' 'Xray restarted with the installed geodata'
         fi
@@ -357,6 +520,8 @@ esac
 rules=$STATE/rules.txt
 profile=
 lan_device=
+mode=
+socks_port=
 while [ "$#" -gt 0 ]; do
     [ "$action" = check ] || [ "$action" = apply ] || fail 'unexpected argument'
     [ "$#" -ge 2 ] || fail "missing value for $1"
@@ -364,6 +529,13 @@ while [ "$#" -gt 0 ]; do
         --rules) rules=$2 ;;
         --profile) profile=$2 ;;
         --lan-device) lan_device=$2 ;;
+        --mode)
+            case "$2" in transparent|proxy) mode=$2 ;; *) fail 'expected --mode transparent or proxy' ;; esac ;;
+        --socks-port)
+            case "$2" in ''|*[!0-9]*) fail '--socks-port must be an integer from 1 to 65535' ;; esac
+            [ "${#2}" -le 5 ] || fail '--socks-port must be an integer from 1 to 65535'
+            socks_port=$(awk -v port="$2" 'BEGIN { if (port < 1 || port > 65535) exit 1; print port + 0 }') ||
+                fail '--socks-port must be an integer from 1 to 65535' ;;
         *) fail "unknown option: $1" ;;
     esac
     shift 2
@@ -381,36 +553,22 @@ if [ "$action" = geo-version ]; then
     exit
 fi
 
-if [ "$action" = status ]; then
-    if [ -f "$FIREWALL" ]; then
-        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting
-        ip -4 rule show pref 90
-        "$XRAY_INIT" status
-    else
-        printf '%s\n' 'LAN interception disabled'
-    fi
-    exit
-fi
-
 lock=/var/lock/xray-geo.lock
 mkdir -p /var/lock
 mkdir "$lock" 2>/dev/null || fail "another invocation holds $lock"
 work=
 trap 'if [ -n "$work" ]; then rm -rf "$work"; fi; rmdir "$lock"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ "$action" = show-config ]; then
-    service=$(ubus call service list '{"name":"xray"}') || fail 'could not query the Xray service'
-    running=$(jsonfilter -s "$service" -e '@.xray.instances.xray.running') ||
-        fail 'Xray service is not running'
-    [ "$running" = true ] || fail 'Xray service is not running'
+if [ "$action" = status ]; then
+    status
+    exit
+fi
 
-    args=$(jsonfilter -s "$service" -e '@.xray.instances.xray.command[*]') ||
-        fail 'could not read the Xray service command'
-    # Match the single-file invocation generated by the OpenWrt init script.
-    expected=$(printf '%s\n' /usr/bin/xray run -config "$CONFIG" -format json)
-    [ "$args" = "$expected" ] || fail 'the running Xray service does not use the managed configuration'
+if [ "$action" = show-config ]; then
+    managed_xray_pid >/dev/null || fail 'managed Xray service is not running'
     [ -f "$CONFIG" ] && [ -r "$CONFIG" ] || fail "$CONFIG: cannot read the configuration file"
     ucode -S - "$CONFIG" 2>/dev/null <<'UCODE' || fail "$CONFIG: could not format the configuration as JSON"
 import { readfile } from 'fs';
@@ -440,15 +598,15 @@ fi
 if [ "$action" = disable ]; then
     [ -f "$CONFIG" ] || fail 'no managed Xray configuration found'
     [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
-    remove_firewall
-    "$ROUTE" disable
-    "$ROUTE" stop
-    "$XRAY_INIT" disable
-    "$XRAY_INIT" stop
-    printf '%s\n' 'LAN interception disabled'
+    trap '' HUP INT TERM
+    deactivate 1
+    printf '%s\n' 'Managed Xray disabled'
     exit
 fi
 
+previous_mode=$(saved_mode) || exit 1
+mode=${mode:-$previous_mode}
+[ "$mode" = proxy ] || [ -z "$socks_port" ] || fail '--socks-port requires proxy mode'
 case "$rules" in
     /*) ;;
     *) rules=$(pwd)/$rules ;;
@@ -470,14 +628,29 @@ case "$lan_device" in
 esac
 [ "${#lan_device}" -le 15 ] && [ -d "/sys/class/net/$lan_device" ] || fail 'LAN device does not exist'
 
+address=127.0.0.1
+port=$PORT
+if [ "$mode" = proxy ]; then
+    ip_addresses=$(ip -4 addr show dev "$lan_device" scope global) || fail "could not read IPv4 addresses for $lan_device"
+    address=$(printf '%s\n' "$ip_addresses" | awk '$1 == "inet" { sub(/\/.*/, "", $2); print $2; exit }')
+    [ -n "$address" ] || fail "no LAN IPv4 address on $lan_device"
+    if [ -z "$socks_port" ] && [ "$previous_mode" = proxy ]; then
+        read_listener && [ "$listener_mode" = proxy ] || fail 'could not read the saved SOCKS listener'
+        socks_port=$listener_port
+    fi
+    port=${socks_port:-$SOCKS_PORT}
+fi
+
 set --
 command -v xray >/dev/null || set -- "$@" xray-core
 [ -s "$ASSETS/geoip.dat" ] || set -- "$@" v2ray-geoip
 [ -s "$ASSETS/geosite.dat" ] || set -- "$@" v2ray-geosite
-apk info -e ip-full >/dev/null 2>&1 || set -- "$@" ip-full
-apk info -e kmod-nft-tproxy >/dev/null 2>&1 || set -- "$@" kmod-nft-tproxy
+if [ "$mode" = transparent ]; then
+    apk info -e ip-full >/dev/null 2>&1 || set -- "$@" ip-full
+    apk info -e kmod-nft-tproxy >/dev/null 2>&1 || set -- "$@" kmod-nft-tproxy
+fi
 if [ "$#" -gt 0 ]; then
-    apk update
+    apk update || fail 'could not refresh APK indexes for missing packages'
     install_missing_packages "$@"
 fi
 # apk add leaves installed packages alone even when a managed asset was deleted.
@@ -487,7 +660,7 @@ repair_missing_geodata
 # Pass credentials via a private file, never via process arguments.
 profile_source=${profile:-$CONFIG}
 if [ "$profile_source" = - ]; then profile_source='standard input'; fi
-ucode -S - "$work/link" "$rules" "$CONFIG" "$PORT" "$profile_source" > "$work/config.json" <<'UCODE'
+ucode -S - "$work/link" "$rules" "$CONFIG" "$port" "$profile_source" "$mode" "$address" > "$work/config.json" <<'UCODE'
 import { readfile } from 'fs';
 
 let profile_source = ARGV[4];
@@ -639,14 +812,21 @@ if (length(proxies) > 1) {
 }
 if (length(domains)) push(rules, { type: 'field', domain: domains, ...target });
 if (length(addresses)) push(rules, { type: 'field', ip: addresses, ...target });
+let inbound = {
+    tag: 'lan', listen: ARGV[6], port: int(ARGV[3]),
+    sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true }
+};
+if (ARGV[5] == 'proxy') {
+    inbound.protocol = 'socks';
+    inbound.settings = { auth: 'noauth', udp: false };
+} else {
+    inbound.protocol = 'dokodemo-door';
+    inbound.settings = { network: 'tcp,udp', followRedirect: true };
+    inbound.streamSettings = { sockopt: { tproxy: 'tproxy' } };
+}
 print(sprintf('%J\n', {
     log: { loglevel: 'warning' },
-    inbounds: [{
-        tag: 'lan', listen: '127.0.0.1', port: int(ARGV[3]), protocol: 'dokodemo-door',
-        settings: { network: 'tcp,udp', followRedirect: true },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true },
-        streamSettings: { sockopt: { tproxy: 'tproxy' } }
-    }],
+    inbounds: [inbound],
     outbounds: [{ tag: 'direct', protocol: 'freedom' }, ...proxies],
     routing
 }));
@@ -661,8 +841,41 @@ if ! test_xray_config "$work/config.json"; then
     fi
     fail "Xray validation failed; check VLESS profile ($profile_source) and routing rules ($rules)"
 fi
+if [ "$mode" = proxy ]; then
+    cat > "$work/firewall.new" <<NFT
+chain xray_geo_socks_input {
+    type filter hook input priority filter - 1; policy accept;
+    iifname != "$lan_device" ip daddr $address tcp dport $port counter drop
+}
+NFT
+else
+    cat > "$work/firewall.new" <<NFT
+chain xray_geo_prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    iifname != "$lan_device" return
+    meta nfproto != ipv4 return
+    fib daddr type local return
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+    udp dport 53 return
+    tcp dport 53 return
+    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$PORT meta mark set meta mark | 0x40000000 counter accept
+    meta l4proto { tcp, udp } counter drop
+}
+NFT
+fi
+
+# Check the candidate with the rendered ruleset without publishing an include that
+# an external firewall reload could pick up during the transition.
+fw4 print > "$work/ruleset" || fail 'could not render firewall rules'
+{
+    printf '\ntable inet fw4 {\n'
+    cat "$work/firewall.new"
+    printf '}\n'
+} >> "$work/ruleset"
+/usr/sbin/nft -c -f "$work/ruleset" || fail 'firewall configuration validation failed'
+
 if [ "$action" = check ]; then
-    printf '%s\n' 'Xray profile and geo rules validated'
+    printf '%s\n' 'Xray profile, geo rules and firewall configuration validated'
     result=0
     geo_versions refresh-if-missing || result=$?
     script_update
@@ -682,25 +895,17 @@ else
     mv -f "$UCI_BACKUP.new" "$UCI_BACKUP"
 fi
 
-cat > "$work/firewall.new" <<NFT
-chain xray_geo_prerouting {
-    type filter hook prerouting priority mangle + 5; policy accept;
-    iifname != "$lan_device" return
-    meta nfproto != ipv4 return
-    fib daddr type local return
-    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
-    udp dport 53 return
-    tcp dport 53 return
-    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$PORT meta mark set meta mark | 0x40000000 counter accept
-    meta l4proto { tcp, udp } counter drop
-}
-NFT
+if [ "$mode" = transparent ] && [ -f "$FIREWALL" ] && [ -x "$ROUTE" ] &&
+   [ "$(route_device)" != "$lan_device" ]; then
+    fail 'disable LAN interception before changing the LAN device'
+fi
 
-cat > "$work/route.new" <<ROUTE_DEVICE
+if [ "$mode" = transparent ]; then
+    cat > "$work/route.new" <<ROUTE_DEVICE
 #!/bin/sh /etc/rc.common
 lan_device='$lan_device'
 ROUTE_DEVICE
-cat >> "$work/route.new" <<'ROUTE_SCRIPT'
+    cat >> "$work/route.new" <<'ROUTE_SCRIPT'
 START=18
 STOP=91
 
@@ -741,6 +946,7 @@ stop() {
     fi
 }
 ROUTE_SCRIPT
+fi
 
 cat > "$work/uci.new" <<UCI
 config xray 'enabled'
@@ -755,7 +961,7 @@ UCI
 save() { if [ -f "$1" ]; then cp -p "$1" "$work/$2.old"; fi; }
 restore() {
     if [ -f "$work/$2.old" ]; then
-        cp -p "$work/$2.old" "$1"
+        cp -p "$work/$2.old" "$1.new" && mv -f "$1.new" "$1"
     else
         rm -f "$1"
     fi
@@ -764,45 +970,94 @@ install_file() {
     cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
 }
 
+install_firewall() {
+    install_file "$work/firewall.new" "$FIREWALL" 644 && fw4 reload || return 1
+    if [ "$mode" = proxy ]; then
+        socks_guard_loaded && [ "$(tproxy_state)" = absent ]
+    else
+        [ "$(tproxy_state)" = present ]
+    fi
+}
+
+was_running=0
+if "$XRAY_INIT" running; then
+    managed_xray_pid >/dev/null || fail 'the running Xray service does not use the managed configuration'
+    read_listener && [ "$listener_mode" = "$previous_mode" ] || fail 'running Xray configuration does not match the saved mode'
+    was_running=1
+fi
+route_was_running=0
+if route_running; then route_was_running=1; fi
+route_was_enabled=0
+if [ -x "$ROUTE" ] && "$ROUTE" enabled; then route_was_enabled=1; fi
+
 save "$CONFIG" config
 save "$XRAY_UCI" uci
 save "$ROUTE" route
 save "$FIREWALL" firewall
-was_active=0
-[ ! -f "$FIREWALL" ] || was_active=1
+save "$MODE" mode
+printf '%s\n' "$mode" > "$work/mode.new"
+
 rollback() {
-    trap '' INT TERM
-    restore "$FIREWALL" firewall
-    fw4 reload || printf '%s\n' 'xray-geo: firewall rollback reload failed' >&2
-    if [ "$was_active" = 0 ]; then
-        "$XRAY_INIT" stop || :
-        "$XRAY_INIT" disable || :
-        if [ -x "$ROUTE" ]; then "$ROUTE" stop || :; "$ROUTE" disable || :; fi
+    local failed=0
+    trap '' HUP INT TERM
+    stop_xray_process || fail 'applying configuration failed; could not stop Xray for rollback'
+    remove_route || failed=1
+    restore "$XRAY_UCI" uci || failed=1
+    restore "$CONFIG" config || failed=1
+    restore "$MODE" mode || failed=1
+    restore "$ROUTE" route || failed=1
+    if [ "$route_was_running" = 1 ]; then "$ROUTE" start || failed=1; fi
+    if [ "$route_was_enabled" = 1 ]; then "$ROUTE" enable || failed=1; fi
+    restore "$FIREWALL" firewall && fw4 reload || failed=1
+    if [ "$previous_mode" = proxy ] && { [ "$was_running" = 1 ] || [ -f "$work/firewall.old" ]; }; then
+        socks_guard_loaded || failed=1
     fi
-    restore "$XRAY_UCI" uci
-    if [ "$boot_state" = enabled ]; then "$XRAY_INIT" enable || :; fi
-    restore "$CONFIG" config
-    restore "$ROUTE" route
-    if [ "$was_active" = 1 ]; then "$XRAY_INIT" restart || :; fi
+    if [ "$failed" = 1 ]; then
+        "$XRAY_INIT" disable || :
+        fail 'applying configuration failed; rollback incomplete and Xray left stopped'
+    fi
+    if [ "$boot_state" = enabled ]; then
+        "$XRAY_INIT" enable || failed=1
+    else
+        "$XRAY_INIT" disable || failed=1
+    fi
+    if [ "$was_running" = 1 ]; then
+        "$XRAY_INIT" start && wait_for_xray || failed=1
+    fi
+    [ "$failed" = 0 ] || fail 'applying configuration failed; rollback incomplete'
     fail 'applying configuration failed; previous files restored'
 }
 
 activate() {
     mkdir -p "$STATE" || return 1
+    if [ "$previous_mode" = proxy ] || [ "$mode" = proxy ]; then
+        stop_xray_process || return 1
+    fi
+    if [ "$mode" = proxy ]; then
+        install_firewall || return 1
+        remove_route && rm -f "$ROUTE" || return 1
+    fi
     install_file "$work/config.json" "$CONFIG" 600 || return 1
     install_file "$work/uci.new" "$XRAY_UCI" 600 || return 1
-    install_file "$work/route.new" "$ROUTE" 755 || return 1
-    install_file "$work/firewall.new" "$FIREWALL" 644 || return 1
-    fw4 check || return 1
-    "$ROUTE" start && "$ROUTE" enable || return 1
     if "$XRAY_INIT" running; then
         "$XRAY_INIT" restart || return 1
     else
         "$XRAY_INIT" start || return 1
     fi
-    wait_for_xray && "$XRAY_INIT" enable && fw4 reload
+    wait_for_xray && "$XRAY_INIT" enable || return 1
+    if [ "$mode" = transparent ]; then
+        install_file "$work/route.new" "$ROUTE" 755 || return 1
+        "$ROUTE" start && "$ROUTE" enable || return 1
+        install_firewall || return 1
+    fi
+    install_file "$work/mode.new" "$MODE" 600
 }
 
-trap rollback INT TERM
+trap rollback HUP INT TERM
 activate || rollback
-printf '%s\n' "Xray LAN interception enabled on $lan_device"
+trap - HUP INT TERM
+if [ "$mode" = proxy ]; then
+    printf 'Xray SOCKS5 enabled on %s:%s (%s)\n' "$address" "$port" "$lan_device"
+else
+    printf 'Xray LAN interception enabled on %s\n' "$lan_device"
+fi
