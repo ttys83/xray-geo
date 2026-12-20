@@ -421,8 +421,20 @@ socks_guard_loaded() {
         END { exit !found }'
 }
 
+tproxy_state() {
+    local table
+    table=$(/usr/sbin/nft -j list table inet fw4) || return 1
+    # fw4 can leave the prerouting chain in place after flushing its rules.
+    if printf '%s\n' "$table" | jsonfilter \
+        -e '@.nftables[@.rule.chain="xray_geo_prerouting"].rule.expr[*].tproxy' >/dev/null; then
+        printf '%s\n' present
+    else
+        printf '%s\n' absent
+    fi
+}
+
 status() {
-    local selected listener_address listener_port listener_mode listener_socket
+    local selected listener_address listener_port listener_mode listener_socket tproxy
     selected=$(saved_mode) || exit 1
     if [ ! -x "$XRAY_INIT" ] || ! "$XRAY_INIT" running; then
         printf 'Xray disabled (saved mode: %s)\n' "$selected"
@@ -434,14 +446,16 @@ status() {
     printf 'Xray mode: %s\n' "$listener_mode"
     [ "$listener_mode" = "$selected" ] || fail "the active mode differs from the saved mode ($selected)"
     xray_listening || fail "Xray is not listening on $listener_address:$listener_port"
+    tproxy=$(tproxy_state) || fail 'could not inspect LAN interception rules'
     if [ "$listener_mode" = proxy ]; then
         printf 'SOCKS5: %s:%s\n' "$listener_address" "$listener_port"
         socks_guard_loaded || fail 'SOCKS LAN access rule missing'
-        if /usr/sbin/nft list chain inet fw4 xray_geo_prerouting >/dev/null 2>&1 || route_running; then
+        if [ "$tproxy" = present ] || route_running; then
             fail 'managed LAN interception remains active'
         fi
     else
-        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting || fail 'LAN interception rule missing'
+        [ "$tproxy" = present ] || fail 'LAN interception rule missing'
+        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting || fail 'could not list LAN interception chain'
         route_running || fail 'managed policy routing missing'
         ip -4 rule show pref 90
     fi
@@ -947,9 +961,9 @@ install_file() {
 install_firewall() {
     install_file "$work/firewall.new" "$FIREWALL" 644 && fw4 reload || return 1
     if [ "$mode" = proxy ]; then
-        socks_guard_loaded && ! /usr/sbin/nft list chain inet fw4 xray_geo_prerouting >/dev/null 2>&1
+        socks_guard_loaded && [ "$(tproxy_state)" = absent ]
     else
-        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting >/dev/null
+        [ "$(tproxy_state)" = present ]
     fi
 }
 
