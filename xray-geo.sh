@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.4.0
+VERSION=1.4.1
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 MODE=$STATE/mode
@@ -14,6 +14,9 @@ BOOT_BACKUP=$STATE/xray.boot-before
 ASSETS=/usr/share/xray
 FIREWALL=/etc/nftables.d/95-xray-geo.nft
 ROUTE=/etc/init.d/xray-geo-route
+HOTPLUG=/etc/hotplug.d/iface/99-xray-geo
+ROUTE_PAUSED=/var/run/xray-geo-route.paused
+TPROXY_CHAIN=xray_geo_tproxy
 XRAY_INIT=/etc/init.d/xray
 XRAY_UCI=/etc/config/xray
 PORT=12347
@@ -23,7 +26,7 @@ fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
     printf 'Usage: %s check|apply [--mode transparent|proxy] [--socks-port PORT]\n' "${0##*/}"
     printf '       %s             [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
-    printf '       %s update|geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
+    printf '       %s update|migrate|geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
     printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
@@ -36,6 +39,7 @@ proxy serves TCP SOCKS5 on the LAN IPv4 address, port 1080 by default.
 check installs missing dependencies and validates without activating the proxy.
 It also checks GitHub and offers to install a newer version in an interactive terminal.
 update installs a newer xray-geo script from GitHub.
+migrate upgrades the active transparent runtime without rebuilding the Xray configuration.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
 geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
 show-config prints formatted JSON for the running managed Xray, including credentials.
@@ -75,8 +79,31 @@ remove_firewall() {
     fi
 }
 
+route_is_new() {
+    [ -f "$ROUTE" ] && grep -Fq 'procd_set_param command /usr/bin/xray-geo route-watch' "$ROUTE"
+}
+
+route_is_legacy() {
+    [ -f "$ROUTE" ] && grep -Fxq 'START=18' "$ROUTE" && grep -Fxq 'route_table=190' "$ROUTE"
+}
+
 remove_route() {
-    [ ! -x "$ROUTE" ] || { "$ROUTE" stop && "$ROUTE" disable; }
+    local lan_device
+    if [ -f "$HOTPLUG" ] && grep -Fxq '# Managed by xray-geo.' "$HOTPLUG"; then
+        rm -f "$HOTPLUG" || return 1
+    fi
+    [ -x "$ROUTE" ] || return 0
+    lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
+    "$ROUTE" disable || return 1
+    if route_is_new; then
+        if "$ROUTE" running; then "$ROUTE" unwatch || return 1; fi
+        route_remove_owned || return 1
+    elif route_is_legacy; then
+        route_remove_legacy || return 1
+    else
+        return 1
+    fi
+    rm -f "$ROUTE_PAUSED"
 }
 
 stop_xray_process() {
@@ -170,7 +197,7 @@ uninstall() {
     if [ "$legacy" = 1 ]; then
         printf '%s\n' 'xray-geo: packages from before ownership tracking were kept' >&2
     fi
-    rm -f "$ROUTE" "$CONFIG" "$MODE" "$STATE/rules.txt"
+    rm -f "$ROUTE" "$ROUTE_PAUSED" "$CONFIG" "$MODE" "$STATE/rules.txt"
     rm -f "$PACKAGES" "$PACKAGES.new" "$UCI_BACKUP" "$UCI_BACKUP.new" "$BOOT_BACKUP"
     rmdir "$STATE" 2>/dev/null || :
     rm -f "$COMMAND"
@@ -388,9 +415,11 @@ read_listener() {
 }
 
 xray_listening() {
-    local pid sockets
+    local pid sockets protocol=${1:-tcp} state=0A
+    if [ "$protocol" = udp ]; then state=07; fi
     pid=$(managed_xray_pid) || return 1
-    sockets=$(awk -v address="$listener_socket" '$2 == address && $4 == "0A" { print $10 }' /proc/net/tcp) || return 1
+    sockets=$(awk -v address="$listener_socket" -v state="$state" \
+        '$2 == address && $4 == state { print $10 }' "/proc/net/$protocol") || return 1
     [ -n "$sockets" ] || return 1
     ls -l "/proc/$pid/fd" 2>/dev/null | awk -v sockets="$sockets" '
         BEGIN { split(sockets, inode, "\n"); for (i in inode) expected["socket:[" inode[i] "]"] = 1 }
@@ -402,7 +431,9 @@ wait_for_xray() {
     local attempt=0 listener_address listener_port listener_mode listener_socket
     read_listener || return 1
     while [ "$attempt" -lt 15 ]; do
-        if xray_listening; then return 0; fi
+        if xray_listening tcp && { [ "$listener_mode" != transparent ] || xray_listening udp; }; then
+            return 0
+        fi
         attempt=$((attempt + 1))
         sleep 1
     done
@@ -413,15 +444,217 @@ route_device() {
     sed -n "s/^lan_device='\([a-zA-Z0-9_.-][a-zA-Z0-9_.-]*\)'$/\1/p" "$ROUTE"
 }
 
+# BEGIN ROUTING
+route_priority=90
+route_mark=0x40000000
+route_table=190
+route_protocol=242
+
+route_rules() {
+    local output
+    output=$(ip -N -4 rule show pref "$route_priority") || return 1
+    printf '%s\n' "$output" | awk 'NF {$1=$1; print}'
+}
+
+route_routes() {
+    local output
+    if output=$(LC_ALL=C ip -N -4 route show table "$route_table" 2>&1); then
+        printf '%s\n' "$output" | awk 'NF {$1=$1; print}'
+    elif [ "$output" = "$(printf 'Error: ipv4: FIB table does not exist.\nDump terminated')" ]; then
+        return 0
+    else
+        printf '%s\n' "$output" >&2
+        return 1
+    fi
+}
+
+route_rule_key() {
+    printf '%s: from all fwmark %s/%s iif %s' "$route_priority" "$route_mark" "$route_mark" "$lan_device"
+}
+
+route_rule_matches() {
+    local line=$1 key suffix=" lookup $route_table"
+    key=$(route_rule_key)
+    if [ "$2" = owned ]; then suffix="$suffix proto $route_protocol"; fi
+    [ "$line" = "$key$suffix" ] || [ "$line" = "$key [detached]$suffix" ]
+}
+
+route_entry_matches() {
+    local suffix=" dev lo proto $route_protocol scope 254"
+    [ "$2" != legacy ] || suffix=" dev lo scope 254"
+    [ "$1" = "2 default$suffix" ] || [ "$1" = "2 0.0.0.0/0$suffix" ]
+}
+
+route_rule_change() {
+    ip -4 rule "$1" pref "$route_priority" iif "$lan_device" \
+        fwmark "$route_mark/$route_mark" table "$route_table" protocol "$2"
+}
+
+route_entry_change() {
+    ip -4 route "$1" local default dev lo table "$route_table" proto "$2" scope host
+}
+
+route_ready() {
+    local rules routes
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    case "$rules" in *' [detached]'*) return 1 ;; esac
+    route_rule_matches "$rules" owned && route_entry_matches "$routes" owned
+}
+
+route_ensure() {
+    local rules routes created_route=0
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    if { [ -n "$rules" ] && ! route_rule_matches "$rules" owned; } ||
+       { [ -n "$routes" ] && ! route_entry_matches "$routes" owned; }; then
+        printf '%s\n' 'xray-geo: policy priority 90 or routing table 190 already in use' >&2
+        return 1
+    fi
+    if [ -z "$routes" ]; then
+        route_entry_change add "$route_protocol" || return 1
+        created_route=1
+    fi
+    if [ -z "$rules" ] && ! route_rule_change add "$route_protocol"; then
+        if [ "$created_route" = 1 ]; then route_entry_change del "$route_protocol"; fi
+        return 1
+    fi
+    route_ready
+}
+
+route_remove_owned() {
+    local rules routes line
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    while IFS= read -r line; do
+        if route_rule_matches "$line" owned; then
+            route_rule_change del "$route_protocol" || return 1
+        fi
+    done <<EOF_RULES
+$rules
+EOF_RULES
+    while IFS= read -r line; do
+        if route_entry_matches "$line" owned; then
+            route_entry_change del "$route_protocol" || return 1
+        fi
+    done <<EOF_ROUTES
+$routes
+EOF_ROUTES
+}
+
+route_legacy_preflight() {
+    local rules routes
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    if { [ -z "$rules" ] && [ -z "$routes" ]; } ||
+       { route_rule_matches "$rules" legacy &&
+         { [ -z "$routes" ] || route_entry_matches "$routes" legacy; }; }; then
+        return 0
+    fi
+    printf '%s\n' 'xray-geo: cannot attribute existing priority 90 or table 190 entries to the legacy installation' >&2
+    return 1
+}
+
+route_remove_legacy() {
+    local rules routes
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    # The untagged route can only be attributed to 1.4.0 with its matching rule.
+    if route_rule_matches "$rules" legacy; then
+        if route_entry_matches "$routes" legacy; then route_entry_change del 3 || return 1; fi
+        route_rule_change del 0
+    fi
+}
+
+route_restore_legacy() {
+    local rules routes created_route=0
+    route_legacy_preflight || return 1
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    if [ -z "$routes" ]; then
+        route_entry_change add 3 || return 1
+        created_route=1
+    fi
+    if [ -z "$rules" ] && ! route_rule_change add 0; then
+        if [ "$created_route" = 1 ]; then route_entry_change del 3; fi
+        return 1
+    fi
+}
+
+route_guarded() {
+    /usr/sbin/nft list chain inet fw4 "$TPROXY_CHAIN" >/dev/null 2>&1
+}
+
+route_close_gate() {
+    local tables
+    tables=$(/usr/sbin/nft list chains) || return 1
+    if printf '%s\n' "$tables" |
+       awk -v chain="$TPROXY_CHAIN" '
+           $1 == "table" { fw4 = ($2 == "inet" && $3 == "fw4") }
+           fw4 && $1 == "chain" && $2 == chain { found = 1 }
+           END { exit !found }'; then
+        /usr/sbin/nft flush chain inet fw4 "$TPROXY_CHAIN"
+    fi
+}
+
+tproxy_rule() {
+    printf 'meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:%s meta mark set meta mark | %s counter accept\n' \
+        "$PORT" "$route_mark"
+}
+
+route_open_gate() {
+    /usr/sbin/nft -f - <<EOF_NFT
+flush chain inet fw4 $TPROXY_CHAIN
+add rule inet fw4 $TPROXY_CHAIN $(tproxy_rule)
+EOF_NFT
+}
+# END ROUTING
+
 route_running() {
-    local device
+    local lan_device
     [ -x "$ROUTE" ] || return 1
-    device=$(route_device) || return 1
-    [ -n "$device" ] || return 1
-    ip -4 rule show pref 90 | awk -v device="$device" '
-        index($0, " iif " device " ") && / fwmark 0x40000000\/0x40000000 / &&
-        /lookup 190([[:space:]]|$)/ { found = 1 }
-        END { exit !found }'
+    lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
+    route_ready
+}
+
+route_managed() {
+    [ -f "$MODE" ] && [ "$(cat "$MODE")" = transparent ] &&
+        [ -x "$ROUTE" ] && "$ROUTE" enabled &&
+        [ -f "$CONFIG" ] && [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]
+}
+
+route_reconcile() {
+    local lan_device listener_address listener_port listener_mode listener_socket state
+    lan_device=$(route_device) || return 1
+    case "$lan_device" in
+        ''|*[!a-zA-Z0-9_.-]*) return 1 ;;
+    esac
+    if [ "${#lan_device}" -gt 15 ] || [ ! -d "/sys/class/net/$lan_device" ]; then
+        route_close_gate || return 1
+        printf 'xray-geo: LAN device %s is unavailable (ip: %s)\n' \
+            "$lan_device" "$(command -v ip || :)" >&2
+        return 1
+    fi
+    if ! route_ready; then
+        route_close_gate && route_ensure || return 1
+    fi
+    state=$(/usr/sbin/nft -j list chain inet fw4 "$TPROXY_CHAIN") || return 1
+    if printf '%s\n' "$state" | jsonfilter -e '@.nftables[*].rule.expr[*].tproxy' >/dev/null; then
+        return 0
+    fi
+    if ! read_listener || [ "$listener_mode" != transparent ] ||
+       ! xray_listening tcp || ! xray_listening udp; then
+        printf '%s\n' 'xray-geo: waiting for the transparent Xray listeners (TCP and UDP)' >&2
+        return 1
+    fi
+    route_open_gate
+}
+
+route_watch() {
+    local previous= message
+    while :; do
+        if message=$("$COMMAND" route-event 2>&1); then
+            previous=
+        elif [ -n "$message" ] && [ "$message" != "$previous" ]; then
+            logger -t xray-geo-route -- "$message"
+            previous=$message
+        fi
+        sleep 5
+    done
 }
 
 socks_guard_loaded() {
@@ -438,6 +671,8 @@ tproxy_state() {
     table=$(/usr/sbin/nft -j list table inet fw4) || return 1
     # fw4 can leave the prerouting chain in place after flushing its rules.
     if printf '%s\n' "$table" | jsonfilter \
+        -e '@.nftables[@.rule.chain="xray_geo_tproxy"].rule.expr[*].tproxy' >/dev/null ||
+       printf '%s\n' "$table" | jsonfilter \
         -e '@.nftables[@.rule.chain="xray_geo_prerouting"].rule.expr[*].tproxy' >/dev/null; then
         printf '%s\n' present
     else
@@ -504,6 +739,230 @@ geo_update() {
     geo_versions
 }
 
+save() { if [ -f "$1" ]; then cp -p "$1" "$work/$2.old"; fi; }
+restore() {
+    if [ -f "$work/$2.old" ]; then
+        cp -p "$work/$2.old" "$1.new" && mv -f "$1.new" "$1"
+    else
+        rm -f "$1"
+    fi
+}
+install_file() {
+    cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
+}
+
+install_firewall() {
+    install_file "$work/firewall.new" "$FIREWALL" 644 && fw4 reload || return 1
+    if [ "$mode" = proxy ]; then
+        socks_guard_loaded && [ "$(tproxy_state)" = absent ]
+    else
+        route_guarded && [ "$(tproxy_state)" = absent ]
+    fi
+}
+
+render_firewall() {
+    if [ "$mode" = proxy ]; then
+        cat <<NFT
+chain xray_geo_socks_input {
+    type filter hook input priority filter - 1; policy accept;
+    iifname != "$lan_device" ip daddr $address tcp dport $port counter drop
+}
+NFT
+    else
+        cat <<NFT
+chain $TPROXY_CHAIN {
+}
+
+chain xray_geo_prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    iifname != "$lan_device" return
+    meta nfproto != ipv4 return
+    fib daddr type local return
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+    udp dport 53 return
+    tcp dport 53 return
+    meta l4proto { tcp, udp } jump $TPROXY_CHAIN
+    meta l4proto { tcp, udp } counter drop
+}
+
+chain xray_geo_forward_guard {
+    type filter hook forward priority filter - 1; policy accept;
+    iifname "$lan_device" meta nfproto ipv4 meta mark & $route_mark == $route_mark counter drop
+}
+NFT
+    fi
+}
+
+render_route_service() {
+    cat <<ROUTE_DEVICE
+#!/bin/sh /etc/rc.common
+lan_device='$lan_device'
+ROUTE_DEVICE
+    cat <<'ROUTE_SCRIPT'
+START=99
+STOP=89
+USE_PROCD=1
+
+extra_command unwatch 'Stop the policy routing monitor'
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/xray-geo route-watch
+    procd_set_param respawn 3600 5 5
+    procd_set_param term_timeout 2
+    procd_close_instance
+}
+
+boot() { rc_procd start_service; }
+service_started() { /usr/bin/xray-geo route-start; }
+stop_service() { :; }
+service_stopped() { /usr/bin/xray-geo route-stop; }
+unwatch() { procd_kill xray-geo-route; }
+ROUTE_SCRIPT
+}
+
+render_route_hotplug() {
+    cat <<'HOTPLUG_SCRIPT'
+#!/bin/sh
+# Managed by xray-geo.
+[ "${ACTION:-}" = ifup ] && [ "${INTERFACE:-}" = lan ] || return 0
+[ -x /usr/bin/xray-geo ] || return 0
+if ! message=$(/usr/bin/xray-geo route-event hotplug 2>&1); then
+    logger -t xray-geo-route -- "$message"
+fi
+HOTPLUG_SCRIPT
+}
+
+prepare_runtime() {
+    render_firewall > "$work/firewall.new" || return 1
+    fw4 print > "$work/ruleset" || return 1
+    {
+        printf '\ntable inet fw4 {\n'
+        cat "$work/firewall.new"
+        printf '}\n'
+        if [ "$mode" = transparent ]; then
+            printf 'add rule inet fw4 %s %s\n' "$TPROXY_CHAIN" "$(tproxy_rule)"
+        fi
+    } >> "$work/ruleset"
+    /usr/sbin/nft -c -f "$work/ruleset" || return 1
+    if [ "$mode" = transparent ]; then
+        if [ -e "$HOTPLUG" ] && ! grep -Fxq '# Managed by xray-geo.' "$HOTPLUG"; then
+            printf 'xray-geo: %s is already in use\n' "$HOTPLUG" >&2
+            return 1
+        fi
+        render_route_service > "$work/route.new" &&
+            render_route_hotplug > "$work/hotplug.new"
+    fi
+}
+
+install_route_runtime() {
+    # rc.common enable does not remove links created with an older START/STOP.
+    if [ -x "$ROUTE" ]; then
+        "$ROUTE" disable || return 1
+        if route_is_legacy; then route_remove_legacy || return 1; fi
+    fi
+    install_file "$work/route.new" "$ROUTE" 755 &&
+        install_file "$work/hotplug.new" "$HOTPLUG" 644 &&
+        "$ROUTE" enable && "$ROUTE" enabled &&
+        rm -f "$ROUTE_PAUSED" && "$ROUTE" boot
+}
+
+save_runtime() {
+    local lan_device rules routes
+    route_was_running=0
+    route_was_enabled=0
+    if [ -x "$ROUTE" ]; then
+        if "$ROUTE" enabled; then route_was_enabled=1; fi
+        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
+        if route_is_new; then
+            if route_ready; then route_was_running=1; fi
+        elif route_is_legacy; then
+            rules=$(route_rules) && routes=$(route_routes) || return 1
+            if route_rule_matches "$rules" legacy && route_entry_matches "$routes" legacy; then
+                route_was_running=1
+            fi
+        else
+            return 1
+        fi
+    fi
+    save "$ROUTE" route && save "$HOTPLUG" hotplug &&
+        save "$ROUTE_PAUSED" paused && save "$FIREWALL" firewall
+}
+
+restore_runtime() {
+    local lan_device mode
+    restore "$ROUTE" route && restore "$HOTPLUG" hotplug &&
+        restore "$ROUTE_PAUSED" paused || return 1
+    if [ "$route_was_running" = 1 ]; then
+        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
+        if route_is_new; then route_ensure || return 1; else route_restore_legacy || return 1; fi
+    fi
+    if [ "$route_was_running" = 0 ] && [ -f "$work/firewall.old" ] && route_is_legacy &&
+       grep -Fq 'chain xray_geo_prerouting' "$work/firewall.old"; then
+        # The old include could intercept without routing. Keep the DROP guard
+        # while restoring a legacy installation that had no working route.
+        mode=transparent
+        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
+        render_firewall > "$work/rollback-firewall" &&
+            install_file "$work/rollback-firewall" "$FIREWALL" 644 || return 1
+        rollback_guarded=1
+    else
+        restore "$FIREWALL" firewall || return 1
+    fi
+    fw4 reload || return 1
+    if [ "$route_was_enabled" = 1 ]; then
+        "$ROUTE" enable && "$ROUTE" enabled || return 1
+        if route_is_new; then "$ROUTE" boot || return 1; fi
+    fi
+}
+
+rollback_migration() {
+    local rollback_guarded=0
+    trap '' HUP INT TERM
+    if [ "$runtime_changed" = 0 ]; then
+        restore "$FIREWALL" firewall && fw4 reload ||
+            fail 'migration failed; firewall rollback incomplete'
+        fail 'migration failed; previous firewall configuration restored'
+    fi
+    if route_close_gate && remove_route && restore_runtime; then
+        if route_is_new && [ "$route_was_running" = 1 ] && [ ! -e "$ROUTE_PAUSED" ]; then
+            route_reconcile || fail 'migration failed; previous runtime restored without active interception'
+        fi
+        [ "$rollback_guarded" = 0 ] || fail 'migration failed; previous routing service restored with interception blocked'
+        fail 'migration failed; previous routing and firewall configuration restored'
+    fi
+    fail 'migration failed; routing and firewall rollback incomplete'
+}
+
+migrate_runtime() {
+    local mode=transparent lan_device listener_address listener_port listener_mode listener_socket
+    local runtime_changed=0
+    [ -x "$ROUTE" ] && [ -f "$FIREWALL" ] && route_managed ||
+        fail 'migration requires an enabled transparent installation'
+    lan_device=$(route_device) && [ -n "$lan_device" ] &&
+        [ "${#lan_device}" -le 15 ] && [ -d "/sys/class/net/$lan_device" ] ||
+        fail 'saved LAN device is unavailable'
+    read_listener && [ "$listener_mode" = transparent ] &&
+        [ "$listener_address" = 127.0.0.1 ] && [ "$listener_port" = "$PORT" ] ||
+        fail 'saved Xray configuration does not match the managed transparent listener'
+    xray_listening tcp && xray_listening udp ||
+        fail 'managed Xray must be listening on TCP and UDP before migration'
+    [ ! -e "$ROUTE_PAUSED" ] || fail 'resume policy routing before migrating'
+    if route_is_new; then
+        route_reconcile || fail 'transparent runtime is already upgraded but is not ready'
+        return
+    fi
+    route_is_legacy || fail 'could not identify the legacy routing service'
+    route_legacy_preflight || fail 'could not migrate legacy routing entries'
+    prepare_runtime && save_runtime || fail 'could not prepare routing migration'
+    trap rollback_migration HUP INT TERM
+    install_firewall || rollback_migration
+    runtime_changed=1
+    install_route_runtime && route_reconcile || rollback_migration
+    trap - HUP INT TERM
+    printf '%s\n' 'Transparent routing and firewall upgraded'
+}
+
 [ "$#" -gt 0 ] || { usage; exit 1; }
 action=$1
 shift
@@ -514,7 +973,8 @@ case "$action" in
         printf 'xray-geo %s\n' "$VERSION"
         exit
         ;;
-    check|apply|update|geo-version|geo-update|status|show-config|disable|uninstall) ;;
+    check|apply|update|migrate|geo-version|geo-update|status|show-config|disable|uninstall) ;;
+    route-event|route-start|route-stop|route-watch) ;;
     *) usage; exit 1 ;;
 esac
 rules=$STATE/rules.txt
@@ -522,6 +982,11 @@ profile=
 lan_device=
 mode=
 socks_port=
+route_source=monitor
+if [ "$action" = route-event ] && [ "${1:-}" = hotplug ]; then
+    route_source=hotplug
+    shift
+fi
 while [ "$#" -gt 0 ]; do
     [ "$action" = check ] || [ "$action" = apply ] || fail 'unexpected argument'
     [ "$#" -ge 2 ] || fail "missing value for $1"
@@ -553,14 +1018,46 @@ if [ "$action" = geo-version ]; then
     exit
 fi
 
+if [ "$action" = route-watch ]; then
+    route_watch
+    exit
+fi
+
 lock=/var/lock/xray-geo.lock
 mkdir -p /var/lock
-mkdir "$lock" 2>/dev/null || fail "another invocation holds $lock"
+if ! mkdir "$lock" 2>/dev/null; then
+    [ "$action" != route-event ] || exit 0
+    fail "another invocation holds $lock"
+fi
 work=
 trap 'if [ -n "$work" ]; then rm -rf "$work"; fi; rmdir "$lock"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+case "$action" in
+    route-event)
+        if route_is_new && route_managed && [ ! -e "$ROUTE_PAUSED" ]; then
+            if ! route_reconcile; then
+                fail "$route_source recovery failed (LAN: $(route_device), ip: $(command -v ip || :))"
+            fi
+        fi
+        exit 0
+        ;;
+    route-start)
+        route_is_new && route_managed || fail 'transparent policy routing is disabled'
+        rm -f "$ROUTE_PAUSED"
+        route_reconcile
+        exit
+        ;;
+    route-stop)
+        route_is_new || fail 'managed routing service missing'
+        lan_device=$(route_device) && [ -n "$lan_device" ] || fail 'saved LAN device missing'
+        : > "$ROUTE_PAUSED"
+        route_close_gate && route_remove_owned
+        exit
+        ;;
+esac
 
 if [ "$action" = status ]; then
     status
@@ -582,6 +1079,11 @@ work=$(mktemp -d /tmp/xray-geo.XXXXXX)
 
 if [ "$action" = update ]; then
     script_update
+    exit
+fi
+
+if [ "$action" = migrate ]; then
+    migrate_runtime
     exit
 fi
 
@@ -841,38 +1343,7 @@ if ! test_xray_config "$work/config.json"; then
     fi
     fail "Xray validation failed; check VLESS profile ($profile_source) and routing rules ($rules)"
 fi
-if [ "$mode" = proxy ]; then
-    cat > "$work/firewall.new" <<NFT
-chain xray_geo_socks_input {
-    type filter hook input priority filter - 1; policy accept;
-    iifname != "$lan_device" ip daddr $address tcp dport $port counter drop
-}
-NFT
-else
-    cat > "$work/firewall.new" <<NFT
-chain xray_geo_prerouting {
-    type filter hook prerouting priority mangle + 5; policy accept;
-    iifname != "$lan_device" return
-    meta nfproto != ipv4 return
-    fib daddr type local return
-    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
-    udp dport 53 return
-    tcp dport 53 return
-    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$PORT meta mark set meta mark | 0x40000000 counter accept
-    meta l4proto { tcp, udp } counter drop
-}
-NFT
-fi
-
-# Check the candidate with the rendered ruleset without publishing an include that
-# an external firewall reload could pick up during the transition.
-fw4 print > "$work/ruleset" || fail 'could not render firewall rules'
-{
-    printf '\ntable inet fw4 {\n'
-    cat "$work/firewall.new"
-    printf '}\n'
-} >> "$work/ruleset"
-/usr/sbin/nft -c -f "$work/ruleset" || fail 'firewall configuration validation failed'
+prepare_runtime || fail 'firewall or routing configuration validation failed'
 
 if [ "$action" = check ]; then
     printf '%s\n' 'Xray profile, geo rules and firewall configuration validated'
@@ -888,7 +1359,8 @@ if [ -f "$CONFIG" ]; then
     [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
 else
     [ "$(uci -q get xray.enabled.enabled || :)" = 0 ] && ! "$XRAY_INIT" running || fail 'an existing Xray service is configured; review it before applying'
-    [ ! -e "$FIREWALL" ] && [ ! -e "$ROUTE" ] || fail 'managed firewall or routing path already exists'
+    [ ! -e "$FIREWALL" ] && [ ! -e "$ROUTE" ] && [ ! -e "$HOTPLUG" ] ||
+        fail 'managed firewall or routing path already exists'
     mkdir -p "$STATE"
     printf '%s\n' "$boot_state" > "$BOOT_BACKUP"
     cp -p "$XRAY_UCI" "$UCI_BACKUP.new"
@@ -899,53 +1371,8 @@ if [ "$mode" = transparent ] && [ -f "$FIREWALL" ] && [ -x "$ROUTE" ] &&
    [ "$(route_device)" != "$lan_device" ]; then
     fail 'disable LAN interception before changing the LAN device'
 fi
-
-if [ "$mode" = transparent ]; then
-    cat > "$work/route.new" <<ROUTE_DEVICE
-#!/bin/sh /etc/rc.common
-lan_device='$lan_device'
-ROUTE_DEVICE
-    cat >> "$work/route.new" <<'ROUTE_SCRIPT'
-START=18
-STOP=91
-
-priority=90
-mark=0x40000000
-route_table=190
-
-has_rule() {
-    ip -4 rule show pref "$priority" |
-        grep -F " iif $lan_device " |
-        grep -F " fwmark $mark/$mark " |
-        grep -Eq "lookup $route_table([[:space:]]|$)"
-}
-
-start() {
-    if ! has_rule; then
-        if [ -n "$(ip -4 rule show pref "$priority")" ] ||
-           [ -n "$(ip -4 route show table "$route_table" 2>/dev/null)" ]; then
-            echo 'xray-geo: policy priority or routing table already in use' >&2
-            return 1
-        fi
-    fi
-    ip -4 route replace local 0.0.0.0/0 dev lo table "$route_table" || return 1
-    # Only incoming packets should use the local-delivery table.
-    if ! has_rule && ! ip -4 rule add pref "$priority" iif "$lan_device" fwmark "$mark/$mark" table "$route_table"; then
-        ip -4 route del local 0.0.0.0/0 dev lo table "$route_table"
-        return 1
-    fi
-}
-
-stop() {
-    if has_rule; then
-        if ip -4 route show table "$route_table" 2>/dev/null |
-            grep -Eq '^local (default|0\.0\.0\.0/0) dev lo([[:space:]]|$)'; then
-            ip -4 route del local 0.0.0.0/0 dev lo table "$route_table" || return 1
-        fi
-        ip -4 rule del pref "$priority" iif "$lan_device" fwmark "$mark/$mark" table "$route_table" || return 1
-    fi
-}
-ROUTE_SCRIPT
+if [ "$mode" = transparent ] && route_is_legacy; then
+    route_legacy_preflight || fail 'could not migrate legacy routing entries'
 fi
 
 cat > "$work/uci.new" <<UCI
@@ -958,57 +1385,28 @@ config xray 'config'
     option format 'json'
 UCI
 
-save() { if [ -f "$1" ]; then cp -p "$1" "$work/$2.old"; fi; }
-restore() {
-    if [ -f "$work/$2.old" ]; then
-        cp -p "$work/$2.old" "$1.new" && mv -f "$1.new" "$1"
-    else
-        rm -f "$1"
-    fi
-}
-install_file() {
-    cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
-}
-
-install_firewall() {
-    install_file "$work/firewall.new" "$FIREWALL" 644 && fw4 reload || return 1
-    if [ "$mode" = proxy ]; then
-        socks_guard_loaded && [ "$(tproxy_state)" = absent ]
-    else
-        [ "$(tproxy_state)" = present ]
-    fi
-}
-
 was_running=0
 if "$XRAY_INIT" running; then
     managed_xray_pid >/dev/null || fail 'the running Xray service does not use the managed configuration'
     read_listener && [ "$listener_mode" = "$previous_mode" ] || fail 'running Xray configuration does not match the saved mode'
     was_running=1
 fi
-route_was_running=0
-if route_running; then route_was_running=1; fi
-route_was_enabled=0
-if [ -x "$ROUTE" ] && "$ROUTE" enabled; then route_was_enabled=1; fi
-
+save_runtime || fail 'could not save the previous routing and firewall state'
 save "$CONFIG" config
 save "$XRAY_UCI" uci
-save "$ROUTE" route
-save "$FIREWALL" firewall
 save "$MODE" mode
 printf '%s\n' "$mode" > "$work/mode.new"
 
 rollback() {
-    local failed=0
+    local failed=0 rollback_guarded=0
     trap '' HUP INT TERM
+    route_close_gate || failed=1
     stop_xray_process || fail 'applying configuration failed; could not stop Xray for rollback'
     remove_route || failed=1
     restore "$XRAY_UCI" uci || failed=1
     restore "$CONFIG" config || failed=1
     restore "$MODE" mode || failed=1
-    restore "$ROUTE" route || failed=1
-    if [ "$route_was_running" = 1 ]; then "$ROUTE" start || failed=1; fi
-    if [ "$route_was_enabled" = 1 ]; then "$ROUTE" enable || failed=1; fi
-    restore "$FIREWALL" firewall && fw4 reload || failed=1
+    restore_runtime || failed=1
     if [ "$previous_mode" = proxy ] && { [ "$was_running" = 1 ] || [ -f "$work/firewall.old" ]; }; then
         socks_guard_loaded || failed=1
     fi
@@ -1023,8 +1421,12 @@ rollback() {
     fi
     if [ "$was_running" = 1 ]; then
         "$XRAY_INIT" start && wait_for_xray || failed=1
+        if route_is_new && [ "$route_was_running" = 1 ] && [ ! -e "$ROUTE_PAUSED" ]; then
+            route_reconcile || failed=1
+        fi
     fi
     [ "$failed" = 0 ] || fail 'applying configuration failed; rollback incomplete'
+    [ "$rollback_guarded" = 0 ] || fail 'applying configuration failed; previous routing service restored with interception blocked'
     fail 'applying configuration failed; previous files restored'
 }
 
@@ -1033,8 +1435,8 @@ activate() {
     if [ "$previous_mode" = proxy ] || [ "$mode" = proxy ]; then
         stop_xray_process || return 1
     fi
+    install_firewall || return 1
     if [ "$mode" = proxy ]; then
-        install_firewall || return 1
         remove_route && rm -f "$ROUTE" || return 1
     fi
     install_file "$work/config.json" "$CONFIG" 600 || return 1
@@ -1045,12 +1447,10 @@ activate() {
         "$XRAY_INIT" start || return 1
     fi
     wait_for_xray && "$XRAY_INIT" enable || return 1
+    install_file "$work/mode.new" "$MODE" 600 || return 1
     if [ "$mode" = transparent ]; then
-        install_file "$work/route.new" "$ROUTE" 755 || return 1
-        "$ROUTE" start && "$ROUTE" enable || return 1
-        install_firewall || return 1
+        install_route_runtime && route_reconcile || return 1
     fi
-    install_file "$work/mode.new" "$MODE" 600
 }
 
 trap rollback HUP INT TERM
