@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.4.1
+VERSION=1.4.2
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 MODE=$STATE/mode
@@ -26,7 +26,7 @@ fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
 usage() {
     printf 'Usage: %s check|apply [--mode transparent|proxy] [--socks-port PORT]\n' "${0##*/}"
     printf '       %s             [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
-    printf '       %s update|migrate|geo-version|geo-update|status|show-config|disable|uninstall\n' "${0##*/}"
+    printf '       %s update|migrate|geo-version|geo-update|xray-update|status|show-config|disable|uninstall\n' "${0##*/}"
     printf '       %s --version\n' "${0##*/}"
     cat <<'HELP'
 Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
@@ -42,6 +42,7 @@ update installs a newer xray-geo script from GitHub.
 migrate upgrades the active transparent runtime without rebuilding the Xray configuration.
 geo-version refreshes APK indexes and compares installed and repository geodata versions.
 geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
+xray-update upgrades xray-core from APK and restarts a running managed Xray.
 show-config prints formatted JSON for the running managed Xray, including credentials.
 uninstall removes xray-geo, its saved configuration and rules, and tracked dependencies.
 HELP
@@ -311,7 +312,7 @@ geo_package_version() {
 }
 
 geo_version() {
-    local name=$1 file=$2 package=$3 resolved version comparison relation available result digest
+    local name=$1 file=$2 package=$3 resolved version digest
 
     if [ ! -s "$file" ]; then
         printf '%s: database missing or empty (%s)\n' "$name" "$file" >&2
@@ -326,6 +327,11 @@ geo_version() {
         return
     fi
 
+    apk_version_report "$name" "$package" "$version"
+}
+
+apk_version_report() {
+    local name=$1 package=$2 version=$3 comparison relation available result
     if ! apk policy "$package" 2>/dev/null | awk '
         /^    [^[:space:]]/ && $1 != "lib/apk/db/installed" { found = 1 }
         END { exit !found }'; then
@@ -708,6 +714,57 @@ status() {
     fi
 }
 
+xray_package_version() {
+    local binary owner
+    binary=$(command -v xray) && binary=$(readlink -f "$binary") || return 1
+    owner=$(apk info --who-owns "$binary" 2>/dev/null) || return 1
+    case "$owner" in
+        *' is owned by xray-core-'?*) printf '%s\n' "${owner##* is owned by xray-core-}" ;;
+        *) return 1 ;;
+    esac
+}
+
+xray_version() {
+    local version
+    if ! version=$(xray_package_version); then
+        printf '%s\n' 'Xray: executable is not owned by the APK package xray-core'
+        return 0
+    fi
+    apk_version_report Xray xray-core "$version"
+}
+
+xray_update() {
+    local version managed=0 running=0 listener_address listener_port listener_mode listener_socket
+    command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
+    xray_package_version >/dev/null || fail 'the active Xray executable is not managed by the APK package xray-core'
+    if [ -f "$CONFIG" ] && [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]; then
+        managed=1
+    fi
+    if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" running; then
+        [ "$managed" = 1 ] && managed_xray_pid >/dev/null ||
+            fail 'running Xray is not managed by xray-geo'
+        read_listener || fail 'could not read the managed Xray listener'
+        if [ "$listener_mode" = proxy ]; then
+            socks_guard_loaded || fail 'SOCKS LAN access rule missing'
+        fi
+        running=1
+    fi
+
+    apk --timeout 15 update || fail 'could not refresh all APK indexes'
+    apk upgrade xray-core || fail 'could not upgrade xray-core'
+    version=$(xray_package_version) || fail 'could not verify the upgraded xray-core package'
+    if [ "$managed" = 1 ]; then
+        test_xray_config "$CONFIG" ||
+            fail 'xray-core updated; configuration validation failed and the service was not restarted'
+    fi
+    if [ "$running" = 1 ]; then
+        "$XRAY_INIT" restart && wait_for_xray ||
+            fail 'xray-core updated; Xray did not resume listening after restart'
+        printf '%s\n' 'Xray restarted with the installed core'
+    fi
+    printf 'Xray: installed %s\n' "$version"
+}
+
 geo_update() {
     local package file resolved listener_address listener_port listener_mode listener_socket
     command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
@@ -973,7 +1030,7 @@ case "$action" in
         printf 'xray-geo %s\n' "$VERSION"
         exit
         ;;
-    check|apply|update|migrate|geo-version|geo-update|status|show-config|disable|uninstall) ;;
+    check|apply|update|migrate|geo-version|geo-update|xray-update|status|show-config|disable|uninstall) ;;
     route-event|route-start|route-stop|route-watch) ;;
     *) usage; exit 1 ;;
 esac
@@ -1089,6 +1146,11 @@ fi
 
 if [ "$action" = uninstall ]; then
     uninstall
+    exit
+fi
+
+if [ "$action" = xray-update ]; then
+    xray_update
     exit
 fi
 
@@ -1348,7 +1410,15 @@ prepare_runtime || fail 'firewall or routing configuration validation failed'
 if [ "$action" = check ]; then
     printf '%s\n' 'Xray profile, geo rules and firewall configuration validated'
     result=0
-    geo_versions refresh-if-missing || result=$?
+    if apk --timeout 15 update >&2; then
+        geo_versions || result=$?
+        xray_version || result=$?
+    else
+        printf '%s\n' 'xray-geo: could not refresh all APK indexes; checking cached versions' >&2
+        geo_versions || :
+        xray_version || :
+        result=2
+    fi
     script_update
     exit "$result"
 fi
