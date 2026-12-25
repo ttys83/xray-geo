@@ -1,0 +1,11 @@
+chain xray_geo_prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    iifname != "lab-lan" return
+    meta nfproto != ipv4 return
+    fib daddr type local return
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+    udp dport 53 return
+    tcp dport 53 return
+    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:12347 meta mark set meta mark | 0x40000000 counter accept
+    meta l4proto { tcp, udp } counter drop
+}
