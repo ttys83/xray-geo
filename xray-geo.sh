@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.4.2
+VERSION=1.5.0
 STATE=/etc/xray-geo
 CONFIG=$STATE/config.json
 MODE=$STATE/mode
@@ -22,31 +22,19 @@ XRAY_UCI=/etc/config/xray
 PORT=12347
 SOCKS_PORT=1080
 
+SAVED=$STATE/saved.json
+ENGINE=$STATE/manager.sh
+MANAGER=/etc/init.d/xray-geo
+KEEP=/lib/upgrade/keep.d/xray-geo
+RC=/etc/rc.d
+START_LINK=$RC/S95xray-geo
+STOP_LINK=$RC/K10xray-geo
+RUN=/var/run/xray-geo
+SYSNET=/sys/class/net
+DEFAULT_UCI=/etc/xray
 fail() { printf '%s\n' "xray-geo: $*" >&2; exit 1; }
-usage() {
-    printf 'Usage: %s check|apply [--mode transparent|proxy] [--socks-port PORT]\n' "${0##*/}"
-    printf '       %s             [--rules FILE] [--profile FILE|-] [--lan-device DEVICE]\n' "${0##*/}"
-    printf '       %s update|migrate|geo-version|geo-update|xray-update|status|show-config|disable|uninstall\n' "${0##*/}"
-    printf '       %s --version\n' "${0##*/}"
-    cat <<'HELP'
-Rules default to /etc/xray-geo/rules.txt. Use --profile on the first run.
-Use one rule per line: example.org, domain:example.org, geosite:youtube or geoip:de.
-A profile contains vless:// XHTTP links, one per line. '-' reads from standard input.
-Two or more distinct profiles are used in round-robin order for matching traffic.
-Without --profile, the existing managed profile is reused.
-Without --mode, reuse the last applied mode (initially transparent).
-proxy serves TCP SOCKS5 on the LAN IPv4 address, port 1080 by default.
-check installs missing dependencies and validates without activating the proxy.
-It also checks GitHub and offers to install a newer version in an interactive terminal.
-update installs a newer xray-geo script from GitHub.
-migrate upgrades the active transparent runtime without rebuilding the Xray configuration.
-geo-version refreshes APK indexes and compares installed and repository geodata versions.
-geo-update upgrades GeoIP and GeoSite from APK and reloads a running managed Xray.
-xray-update upgrades xray-core from APK and restarts a running managed Xray.
-show-config prints formatted JSON for the running managed Xray, including credentials.
-uninstall removes xray-geo, its saved configuration and rules, and tracked dependencies.
-HELP
-}
+log() { logger -t xray-geo -- "$*" 2>/dev/null || :; }
+note() { printf 'xray-geo: %s\n' "$*" >&2; case "${action:-}" in tick|hotplug|route-event) :;; *) log "$*";; esac; }
 
 install_missing_packages() {
     local package count=$#
@@ -67,44 +55,7 @@ install_missing_packages() {
     } > "$work/packages"
     sort -u "$work/packages" > "$PACKAGES.new"
     mv -f "$PACKAGES.new" "$PACKAGES"
-    apk add "$@" || fail 'could not install missing packages'
-}
-
-remove_firewall() {
-    [ -f "$FIREWALL" ] || return 0
-    mv "$FIREWALL" "$work/firewall"
-    if ! fw4 reload; then
-        mv "$work/firewall" "$FIREWALL"
-        fw4 reload || :
-        fail 'firewall reload failed; previous include restored'
-    fi
-}
-
-route_is_new() {
-    [ -f "$ROUTE" ] && grep -Fq 'procd_set_param command /usr/bin/xray-geo route-watch' "$ROUTE"
-}
-
-route_is_legacy() {
-    [ -f "$ROUTE" ] && grep -Fxq 'START=18' "$ROUTE" && grep -Fxq 'route_table=190' "$ROUTE"
-}
-
-remove_route() {
-    local lan_device
-    if [ -f "$HOTPLUG" ] && grep -Fxq '# Managed by xray-geo.' "$HOTPLUG"; then
-        rm -f "$HOTPLUG" || return 1
-    fi
-    [ -x "$ROUTE" ] || return 0
-    lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
-    "$ROUTE" disable || return 1
-    if route_is_new; then
-        if "$ROUTE" running; then "$ROUTE" unwatch || return 1; fi
-        route_remove_owned || return 1
-    elif route_is_legacy; then
-        route_remove_legacy || return 1
-    else
-        return 1
-    fi
-    rm -f "$ROUTE_PAUSED"
+    apk --timeout 15 add "$@" || { note 'could not install missing packages'; return 1; }
 }
 
 stop_xray_process() {
@@ -122,87 +73,6 @@ stop_xray_process() {
         attempt=$((attempt + 1))
         sleep 1
     done
-}
-
-stop_xray() {
-    stop_xray_process || return 1
-    "$XRAY_INIT" disable
-}
-
-deactivate() {
-    local stop_service=$1
-    # Keep the LAN access rule in place until any managed SOCKS listener is closed.
-    if [ "$stop_service" = 1 ] &&
-       [ "$(jsonfilter -i "$CONFIG" -e '@.inbounds[0].protocol' 2>/dev/null || :)" = socks ]; then
-        stop_xray || fail 'could not stop managed Xray'
-        stop_service=0
-    fi
-    remove_firewall
-    remove_route || fail 'could not remove managed policy routing'
-    if [ "$stop_service" = 1 ]; then stop_xray || fail 'could not stop managed Xray'; fi
-}
-
-saved_mode() {
-    local saved=transparent
-    if [ -f "$MODE" ]; then saved=$(cat "$MODE") || return 1; fi
-    case "$saved" in
-        transparent|proxy) printf '%s\n' "$saved" ;;
-        *) fail "$MODE: invalid saved mode" ;;
-    esac
-}
-
-uninstall() {
-    local package managed=0 legacy=0
-    set --
-    if [ -f "$PACKAGES" ]; then
-        command -v apk >/dev/null || fail 'APK is required to remove tracked packages'
-        while IFS= read -r package; do
-            case "$package" in
-                xray-core|v2ray-geoip|v2ray-geosite|ip-full|kmod-nft-tproxy)
-                    set -- "$@" "$package" ;;
-                *) fail "invalid entry in $PACKAGES" ;;
-            esac
-        done < "$PACKAGES"
-    fi
-
-    if [ -f "$CONFIG" ] || [ -f "$UCI_BACKUP" ]; then
-        if [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]; then
-            managed=1
-            [ -f "$UCI_BACKUP" ] || legacy=1
-        elif [ -f "$UCI_BACKUP" ] && cmp -s "$XRAY_UCI" "$UCI_BACKUP"; then
-            # The original config may already be restored after an interrupted uninstall.
-            :
-        elif [ -e "$XRAY_UCI" ]; then
-            fail "$XRAY_UCI no longer uses the managed configuration; resolve it before uninstalling"
-        fi
-    fi
-
-    # Finish deactivation even if the SSH session is interrupted.
-    trap '' HUP INT TERM
-    if [ "$managed" = 1 ] && [ -x "$XRAY_INIT" ]; then deactivate 1; else deactivate 0; fi
-    if [ -f "$UCI_BACKUP" ]; then
-        if [ "$managed" = 1 ]; then
-            cp -p "$UCI_BACKUP" "$XRAY_UCI.new"
-            mv -f "$XRAY_UCI.new" "$XRAY_UCI"
-        fi
-        if [ "$(cat "$BOOT_BACKUP")" = enabled ] && [ -x "$XRAY_INIT" ]; then
-            "$XRAY_INIT" enable
-        fi
-    elif [ "$legacy" = 1 ]; then
-        rm -f "$XRAY_UCI"
-        printf '%s\n' 'xray-geo: previous Xray configuration was not recorded; removed the managed configuration' >&2
-    fi
-    if [ "$#" -gt 0 ]; then
-        apk del "$@" || fail 'could not remove tracked packages; rerun uninstall to retry'
-    fi
-    if [ "$legacy" = 1 ]; then
-        printf '%s\n' 'xray-geo: packages from before ownership tracking were kept' >&2
-    fi
-    rm -f "$ROUTE" "$ROUTE_PAUSED" "$CONFIG" "$MODE" "$STATE/rules.txt"
-    rm -f "$PACKAGES" "$PACKAGES.new" "$UCI_BACKUP" "$UCI_BACKUP.new" "$BOOT_BACKUP"
-    rmdir "$STATE" 2>/dev/null || :
-    rm -f "$COMMAND"
-    printf '%s\n' 'xray-geo removed'
 }
 
 read_script_version() {
@@ -239,22 +109,6 @@ compare_script_versions() {
     '
 }
 
-install_script_update() (
-    candidate=$1
-    version=$2
-    [ "$(head -n 1 "$candidate")" = '#!/bin/sh' ] && sh -n "$candidate" ||
-        fail 'downloaded file is not a valid shell script'
-    [ ! -d "$COMMAND" ] || fail "$COMMAND is a directory"
-
-    # Stage beside the installed script so the final rename is atomic.
-    staged=$(mktemp "${COMMAND%/*}/.xray-geo.XXXXXX") || fail 'could not stage the script update'
-    trap 'rm -f "$staged"' EXIT
-    trap 'exit 1' HUP INT TERM
-    cp "$candidate" "$staged" && chmod 755 "$staged" && mv -f "$staged" "$COMMAND" ||
-        fail 'could not replace the installed script'
-    printf 'Updated xray-geo to %s\n' "$version"
-)
-
 script_update() {
     local url=https://raw.githubusercontent.com/ttys83/xray-geo/main/xray-geo.sh
     local candidate=$work/github-script installed available relation result answer
@@ -277,18 +131,10 @@ script_update() {
     [ "$relation" = '<' ] || return 0
 
     if [ "$action" = check ]; then
-        if [ "$profile" = - ] || [ ! -t 0 ] || [ ! -t 2 ]; then
-            printf '%s\n' 'Run xray-geo update to install the new version.'
-            return 0
-        fi
-        printf 'Update xray-geo to %s? [y/N] ' "$available" >&2
-        IFS= read -r answer || return 0
-        case "$answer" in
-            y|Y|yes|YES|Yes) ;;
-            *) return 0 ;;
-        esac
+        printf '%s\n' 'Run xray-geo update to install the new version.'
+        return 0
     fi
-    install_script_update "$candidate" "$available"
+    update_engine "$candidate" "$available"
 }
 
 geo_package_version() {
@@ -446,10 +292,6 @@ wait_for_xray() {
     return 1
 }
 
-route_device() {
-    sed -n "s/^lan_device='\([a-zA-Z0-9_.-][a-zA-Z0-9_.-]*\)'$/\1/p" "$ROUTE"
-}
-
 # BEGIN ROUTING
 route_priority=90
 route_mark=0x40000000
@@ -598,7 +440,7 @@ route_close_gate() {
 }
 
 tproxy_rule() {
-    printf 'meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:%s meta mark set meta mark | %s counter accept\n' \
+    printf 'meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:%s meta mark set meta mark | %s counter accept comment "xray-geo:v2"\n' \
         "$PORT" "$route_mark"
 }
 
@@ -609,66 +451,12 @@ add rule inet fw4 $TPROXY_CHAIN $(tproxy_rule)
 EOF_NFT
 }
 # END ROUTING
-
-route_running() {
-    local lan_device
-    [ -x "$ROUTE" ] || return 1
-    lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
-    route_ready
-}
-
-route_managed() {
-    [ -f "$MODE" ] && [ "$(cat "$MODE")" = transparent ] &&
-        [ -x "$ROUTE" ] && "$ROUTE" enabled &&
-        [ -f "$CONFIG" ] && [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ]
-}
-
-route_reconcile() {
-    local lan_device listener_address listener_port listener_mode listener_socket state
-    lan_device=$(route_device) || return 1
-    case "$lan_device" in
-        ''|*[!a-zA-Z0-9_.-]*) return 1 ;;
-    esac
-    if [ "${#lan_device}" -gt 15 ] || [ ! -d "/sys/class/net/$lan_device" ]; then
-        route_close_gate || return 1
-        printf 'xray-geo: LAN device %s is unavailable (ip: %s)\n' \
-            "$lan_device" "$(command -v ip || :)" >&2
-        return 1
-    fi
-    if ! route_ready; then
-        route_close_gate && route_ensure || return 1
-    fi
-    state=$(/usr/sbin/nft -j list chain inet fw4 "$TPROXY_CHAIN") || return 1
-    if printf '%s\n' "$state" | jsonfilter -e '@.nftables[*].rule.expr[*].tproxy' >/dev/null; then
-        return 0
-    fi
-    if ! read_listener || [ "$listener_mode" != transparent ] ||
-       ! xray_listening tcp || ! xray_listening udp; then
-        printf '%s\n' 'xray-geo: waiting for the transparent Xray listeners (TCP and UDP)' >&2
-        return 1
-    fi
-    route_open_gate
-}
-
-route_watch() {
-    local previous= message
-    while :; do
-        if message=$("$COMMAND" route-event 2>&1); then
-            previous=
-        elif [ -n "$message" ] && [ "$message" != "$previous" ]; then
-            logger -t xray-geo-route -- "$message"
-            previous=$message
-        fi
-        sleep 5
-    done
-}
-
 socks_guard_loaded() {
     local rule
-    rule=$(sed -n 's/^ *\(iifname != .* tcp dport [0-9][0-9]*\) counter drop$/\1/p' "$FIREWALL") || return 1
+    rule=$(sed -n 's/^ *\(iifname != .* tcp dport [0-9][0-9]*\) counter drop.*$/\1/p' "$FIREWALL") || return 1
     [ -n "$rule" ] || return 1
     /usr/sbin/nft -n list chain inet fw4 xray_geo_socks_input | awk -v rule="$rule" '
-        index($0, rule " counter ") && $NF == "drop" { found = 1 }
+        index($0, rule " counter ") && ($NF == "drop" || $(NF-2) == "drop") { found = 1 }
         END { exit !found }'
 }
 
@@ -683,34 +471,6 @@ tproxy_state() {
         printf '%s\n' present
     else
         printf '%s\n' absent
-    fi
-}
-
-status() {
-    local selected listener_address listener_port listener_mode listener_socket tproxy
-    selected=$(saved_mode) || exit 1
-    if [ ! -x "$XRAY_INIT" ] || ! "$XRAY_INIT" running; then
-        printf 'Xray disabled (saved mode: %s)\n' "$selected"
-        if [ -f "$FIREWALL" ] || route_running; then fail 'managed firewall or routing remains active'; fi
-        return
-    fi
-    managed_xray_pid >/dev/null || fail 'the running Xray service does not use the managed configuration'
-    read_listener || fail 'could not read the managed Xray listener'
-    printf 'Xray mode: %s\n' "$listener_mode"
-    [ "$listener_mode" = "$selected" ] || fail "the active mode differs from the saved mode ($selected)"
-    xray_listening || fail "Xray is not listening on $listener_address:$listener_port"
-    tproxy=$(tproxy_state) || fail 'could not inspect LAN interception rules'
-    if [ "$listener_mode" = proxy ]; then
-        printf 'SOCKS5: %s:%s\n' "$listener_address" "$listener_port"
-        socks_guard_loaded || fail 'SOCKS LAN access rule missing'
-        if [ "$tproxy" = present ] || route_running; then
-            fail 'managed LAN interception remains active'
-        fi
-    else
-        [ "$tproxy" = present ] || fail 'LAN interception rule missing'
-        /usr/sbin/nft list chain inet fw4 xray_geo_prerouting || fail 'could not list LAN interception chain'
-        route_running || fail 'managed policy routing missing'
-        ip -4 rule show pref 90
     fi
 }
 
@@ -796,434 +556,8 @@ geo_update() {
     geo_versions
 }
 
-save() { if [ -f "$1" ]; then cp -p "$1" "$work/$2.old"; fi; }
-restore() {
-    if [ -f "$work/$2.old" ]; then
-        cp -p "$work/$2.old" "$1.new" && mv -f "$1.new" "$1"
-    else
-        rm -f "$1"
-    fi
-}
-install_file() {
-    cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
-}
 
-install_firewall() {
-    install_file "$work/firewall.new" "$FIREWALL" 644 && fw4 reload || return 1
-    if [ "$mode" = proxy ]; then
-        socks_guard_loaded && [ "$(tproxy_state)" = absent ]
-    else
-        route_guarded && [ "$(tproxy_state)" = absent ]
-    fi
-}
-
-render_firewall() {
-    if [ "$mode" = proxy ]; then
-        cat <<NFT
-chain xray_geo_socks_input {
-    type filter hook input priority filter - 1; policy accept;
-    iifname != "$lan_device" ip daddr $address tcp dport $port counter drop
-}
-NFT
-    else
-        cat <<NFT
-chain $TPROXY_CHAIN {
-}
-
-chain xray_geo_prerouting {
-    type filter hook prerouting priority mangle + 5; policy accept;
-    iifname != "$lan_device" return
-    meta nfproto != ipv4 return
-    fib daddr type local return
-    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
-    udp dport 53 return
-    tcp dport 53 return
-    meta l4proto { tcp, udp } jump $TPROXY_CHAIN
-    meta l4proto { tcp, udp } counter drop
-}
-
-chain xray_geo_forward_guard {
-    type filter hook forward priority filter - 1; policy accept;
-    iifname "$lan_device" meta nfproto ipv4 meta mark & $route_mark == $route_mark counter drop
-}
-NFT
-    fi
-}
-
-render_route_service() {
-    cat <<ROUTE_DEVICE
-#!/bin/sh /etc/rc.common
-lan_device='$lan_device'
-ROUTE_DEVICE
-    cat <<'ROUTE_SCRIPT'
-START=99
-STOP=89
-USE_PROCD=1
-
-extra_command unwatch 'Stop the policy routing monitor'
-
-start_service() {
-    procd_open_instance
-    procd_set_param command /usr/bin/xray-geo route-watch
-    procd_set_param respawn 3600 5 5
-    procd_set_param term_timeout 2
-    procd_close_instance
-}
-
-boot() { rc_procd start_service; }
-service_started() { /usr/bin/xray-geo route-start; }
-stop_service() { :; }
-service_stopped() { /usr/bin/xray-geo route-stop; }
-unwatch() { procd_kill xray-geo-route; }
-ROUTE_SCRIPT
-}
-
-render_route_hotplug() {
-    cat <<'HOTPLUG_SCRIPT'
-#!/bin/sh
-# Managed by xray-geo.
-[ "${ACTION:-}" = ifup ] && [ "${INTERFACE:-}" = lan ] || return 0
-[ -x /usr/bin/xray-geo ] || return 0
-if ! message=$(/usr/bin/xray-geo route-event hotplug 2>&1); then
-    logger -t xray-geo-route -- "$message"
-fi
-HOTPLUG_SCRIPT
-}
-
-prepare_runtime() {
-    render_firewall > "$work/firewall.new" || return 1
-    fw4 print > "$work/ruleset" || return 1
-    {
-        printf '\ntable inet fw4 {\n'
-        cat "$work/firewall.new"
-        printf '}\n'
-        if [ "$mode" = transparent ]; then
-            printf 'add rule inet fw4 %s %s\n' "$TPROXY_CHAIN" "$(tproxy_rule)"
-        fi
-    } >> "$work/ruleset"
-    /usr/sbin/nft -c -f "$work/ruleset" || return 1
-    if [ "$mode" = transparent ]; then
-        if [ -e "$HOTPLUG" ] && ! grep -Fxq '# Managed by xray-geo.' "$HOTPLUG"; then
-            printf 'xray-geo: %s is already in use\n' "$HOTPLUG" >&2
-            return 1
-        fi
-        render_route_service > "$work/route.new" &&
-            render_route_hotplug > "$work/hotplug.new"
-    fi
-}
-
-install_route_runtime() {
-    # rc.common enable does not remove links created with an older START/STOP.
-    if [ -x "$ROUTE" ]; then
-        "$ROUTE" disable || return 1
-        if route_is_legacy; then route_remove_legacy || return 1; fi
-    fi
-    install_file "$work/route.new" "$ROUTE" 755 &&
-        install_file "$work/hotplug.new" "$HOTPLUG" 644 &&
-        "$ROUTE" enable && "$ROUTE" enabled &&
-        rm -f "$ROUTE_PAUSED" && "$ROUTE" boot
-}
-
-save_runtime() {
-    local lan_device rules routes
-    route_was_running=0
-    route_was_enabled=0
-    if [ -x "$ROUTE" ]; then
-        if "$ROUTE" enabled; then route_was_enabled=1; fi
-        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
-        if route_is_new; then
-            if route_ready; then route_was_running=1; fi
-        elif route_is_legacy; then
-            rules=$(route_rules) && routes=$(route_routes) || return 1
-            if route_rule_matches "$rules" legacy && route_entry_matches "$routes" legacy; then
-                route_was_running=1
-            fi
-        else
-            return 1
-        fi
-    fi
-    save "$ROUTE" route && save "$HOTPLUG" hotplug &&
-        save "$ROUTE_PAUSED" paused && save "$FIREWALL" firewall
-}
-
-restore_runtime() {
-    local lan_device mode
-    restore "$ROUTE" route && restore "$HOTPLUG" hotplug &&
-        restore "$ROUTE_PAUSED" paused || return 1
-    if [ "$route_was_running" = 1 ]; then
-        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
-        if route_is_new; then route_ensure || return 1; else route_restore_legacy || return 1; fi
-    fi
-    if [ "$route_was_running" = 0 ] && [ -f "$work/firewall.old" ] && route_is_legacy &&
-       grep -Fq 'chain xray_geo_prerouting' "$work/firewall.old"; then
-        # The old include could intercept without routing. Keep the DROP guard
-        # while restoring a legacy installation that had no working route.
-        mode=transparent
-        lan_device=$(route_device) && [ -n "$lan_device" ] || return 1
-        render_firewall > "$work/rollback-firewall" &&
-            install_file "$work/rollback-firewall" "$FIREWALL" 644 || return 1
-        rollback_guarded=1
-    else
-        restore "$FIREWALL" firewall || return 1
-    fi
-    fw4 reload || return 1
-    if [ "$route_was_enabled" = 1 ]; then
-        "$ROUTE" enable && "$ROUTE" enabled || return 1
-        if route_is_new; then "$ROUTE" boot || return 1; fi
-    fi
-}
-
-rollback_migration() {
-    local rollback_guarded=0
-    trap '' HUP INT TERM
-    if [ "$runtime_changed" = 0 ]; then
-        restore "$FIREWALL" firewall && fw4 reload ||
-            fail 'migration failed; firewall rollback incomplete'
-        fail 'migration failed; previous firewall configuration restored'
-    fi
-    if route_close_gate && remove_route && restore_runtime; then
-        if route_is_new && [ "$route_was_running" = 1 ] && [ ! -e "$ROUTE_PAUSED" ]; then
-            route_reconcile || fail 'migration failed; previous runtime restored without active interception'
-        fi
-        [ "$rollback_guarded" = 0 ] || fail 'migration failed; previous routing service restored with interception blocked'
-        fail 'migration failed; previous routing and firewall configuration restored'
-    fi
-    fail 'migration failed; routing and firewall rollback incomplete'
-}
-
-migrate_runtime() {
-    local mode=transparent lan_device listener_address listener_port listener_mode listener_socket
-    local runtime_changed=0
-    [ -x "$ROUTE" ] && [ -f "$FIREWALL" ] && route_managed ||
-        fail 'migration requires an enabled transparent installation'
-    lan_device=$(route_device) && [ -n "$lan_device" ] &&
-        [ "${#lan_device}" -le 15 ] && [ -d "/sys/class/net/$lan_device" ] ||
-        fail 'saved LAN device is unavailable'
-    read_listener && [ "$listener_mode" = transparent ] &&
-        [ "$listener_address" = 127.0.0.1 ] && [ "$listener_port" = "$PORT" ] ||
-        fail 'saved Xray configuration does not match the managed transparent listener'
-    xray_listening tcp && xray_listening udp ||
-        fail 'managed Xray must be listening on TCP and UDP before migration'
-    [ ! -e "$ROUTE_PAUSED" ] || fail 'resume policy routing before migrating'
-    if route_is_new; then
-        route_reconcile || fail 'transparent runtime is already upgraded but is not ready'
-        return
-    fi
-    route_is_legacy || fail 'could not identify the legacy routing service'
-    route_legacy_preflight || fail 'could not migrate legacy routing entries'
-    prepare_runtime && save_runtime || fail 'could not prepare routing migration'
-    trap rollback_migration HUP INT TERM
-    install_firewall || rollback_migration
-    runtime_changed=1
-    install_route_runtime && route_reconcile || rollback_migration
-    trap - HUP INT TERM
-    printf '%s\n' 'Transparent routing and firewall upgraded'
-}
-
-[ "$#" -gt 0 ] || { usage; exit 1; }
-action=$1
-shift
-case "$action" in
-    -h|--help) usage; exit ;;
-    --version)
-        [ "$#" -eq 0 ] || fail '--version takes no arguments'
-        printf 'xray-geo %s\n' "$VERSION"
-        exit
-        ;;
-    check|apply|update|migrate|geo-version|geo-update|xray-update|status|show-config|disable|uninstall) ;;
-    route-event|route-start|route-stop|route-watch) ;;
-    *) usage; exit 1 ;;
-esac
-rules=$STATE/rules.txt
-profile=
-lan_device=
-mode=
-socks_port=
-route_source=monitor
-if [ "$action" = route-event ] && [ "${1:-}" = hotplug ]; then
-    route_source=hotplug
-    shift
-fi
-while [ "$#" -gt 0 ]; do
-    [ "$action" = check ] || [ "$action" = apply ] || fail 'unexpected argument'
-    [ "$#" -ge 2 ] || fail "missing value for $1"
-    case "$1" in
-        --rules) rules=$2 ;;
-        --profile) profile=$2 ;;
-        --lan-device) lan_device=$2 ;;
-        --mode)
-            case "$2" in transparent|proxy) mode=$2 ;; *) fail 'expected --mode transparent or proxy' ;; esac ;;
-        --socks-port)
-            case "$2" in ''|*[!0-9]*) fail '--socks-port must be an integer from 1 to 65535' ;; esac
-            [ "${#2}" -le 5 ] || fail '--socks-port must be an integer from 1 to 65535'
-            socks_port=$(awk -v port="$2" 'BEGIN { if (port < 1 || port > 65535) exit 1; print port + 0 }') ||
-                fail '--socks-port must be an integer from 1 to 65535' ;;
-        *) fail "unknown option: $1" ;;
-    esac
-    shift 2
-done
-[ "$(id -u)" = 0 ] || fail 'run as root'
-
-if [ "$action" = geo-version ]; then
-    command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
-    if ! apk --timeout 15 update >&2; then
-        printf '%s\n' 'xray-geo: could not refresh all APK indexes; checking cached versions' >&2
-        geo_versions || :
-        exit 1
-    fi
-    geo_versions
-    exit
-fi
-
-if [ "$action" = route-watch ]; then
-    route_watch
-    exit
-fi
-
-lock=/var/lock/xray-geo.lock
-mkdir -p /var/lock
-if ! mkdir "$lock" 2>/dev/null; then
-    [ "$action" != route-event ] || exit 0
-    fail "another invocation holds $lock"
-fi
-work=
-trap 'if [ -n "$work" ]; then rm -rf "$work"; fi; rmdir "$lock"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-case "$action" in
-    route-event)
-        if route_is_new && route_managed && [ ! -e "$ROUTE_PAUSED" ]; then
-            if ! route_reconcile; then
-                fail "$route_source recovery failed (LAN: $(route_device), ip: $(command -v ip || :))"
-            fi
-        fi
-        exit 0
-        ;;
-    route-start)
-        route_is_new && route_managed || fail 'transparent policy routing is disabled'
-        rm -f "$ROUTE_PAUSED"
-        route_reconcile
-        exit
-        ;;
-    route-stop)
-        route_is_new || fail 'managed routing service missing'
-        lan_device=$(route_device) && [ -n "$lan_device" ] || fail 'saved LAN device missing'
-        : > "$ROUTE_PAUSED"
-        route_close_gate && route_remove_owned
-        exit
-        ;;
-esac
-
-if [ "$action" = status ]; then
-    status
-    exit
-fi
-
-if [ "$action" = show-config ]; then
-    managed_xray_pid >/dev/null || fail 'managed Xray service is not running'
-    [ -f "$CONFIG" ] && [ -r "$CONFIG" ] || fail "$CONFIG: cannot read the configuration file"
-    ucode -S - "$CONFIG" 2>/dev/null <<'UCODE' || fail "$CONFIG: could not format the configuration as JSON"
-import { readfile } from 'fs';
-
-printf('%.2J\n', json(readfile(ARGV[0])));
-UCODE
-    exit
-fi
-
-work=$(mktemp -d /tmp/xray-geo.XXXXXX)
-
-if [ "$action" = update ]; then
-    script_update
-    exit
-fi
-
-if [ "$action" = migrate ]; then
-    migrate_runtime
-    exit
-fi
-
-if [ "$action" = uninstall ]; then
-    uninstall
-    exit
-fi
-
-if [ "$action" = xray-update ]; then
-    xray_update
-    exit
-fi
-
-if [ "$action" = geo-update ]; then
-    geo_update
-    exit
-fi
-
-if [ "$action" = disable ]; then
-    [ -f "$CONFIG" ] || fail 'no managed Xray configuration found'
-    [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
-    trap '' HUP INT TERM
-    deactivate 1
-    printf '%s\n' 'Managed Xray disabled'
-    exit
-fi
-
-previous_mode=$(saved_mode) || exit 1
-mode=${mode:-$previous_mode}
-[ "$mode" = proxy ] || [ -z "$socks_port" ] || fail '--socks-port requires proxy mode'
-case "$rules" in
-    /*) ;;
-    *) rules=$(pwd)/$rules ;;
-esac
-[ -f "$rules" ] && [ -r "$rules" ] || fail "$rules: cannot read rules file"
-case "$profile" in
-    -) cat > "$work/link" ;;
-    '') [ -f "$CONFIG" ] || fail 'first run requires --profile FILE or --profile -' ;;
-    *) [ -r "$profile" ] || fail 'cannot read profile file'; cat "$profile" > "$work/link" ;;
-esac
-command -v apk >/dev/null || fail 'this script requires OpenWrt with apk'
-command -v fw4 >/dev/null || fail 'firewall4 is required'
-command -v ucode >/dev/null || fail 'ucode is required'
-if [ -z "$lan_device" ]; then
-    lan_device=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device')
-fi
-case "$lan_device" in
-    ''|*[!a-zA-Z0-9_.-]*) fail 'unable to identify the LAN device' ;;
-esac
-[ "${#lan_device}" -le 15 ] && [ -d "/sys/class/net/$lan_device" ] || fail 'LAN device does not exist'
-
-address=127.0.0.1
-port=$PORT
-if [ "$mode" = proxy ]; then
-    ip_addresses=$(ip -4 addr show dev "$lan_device" scope global) || fail "could not read IPv4 addresses for $lan_device"
-    address=$(printf '%s\n' "$ip_addresses" | awk '$1 == "inet" { sub(/\/.*/, "", $2); print $2; exit }')
-    [ -n "$address" ] || fail "no LAN IPv4 address on $lan_device"
-    if [ -z "$socks_port" ] && [ "$previous_mode" = proxy ]; then
-        read_listener && [ "$listener_mode" = proxy ] || fail 'could not read the saved SOCKS listener'
-        socks_port=$listener_port
-    fi
-    port=${socks_port:-$SOCKS_PORT}
-fi
-
-set --
-command -v xray >/dev/null || set -- "$@" xray-core
-[ -s "$ASSETS/geoip.dat" ] || set -- "$@" v2ray-geoip
-[ -s "$ASSETS/geosite.dat" ] || set -- "$@" v2ray-geosite
-if [ "$mode" = transparent ]; then
-    apk info -e ip-full >/dev/null 2>&1 || set -- "$@" ip-full
-    apk info -e kmod-nft-tproxy >/dev/null 2>&1 || set -- "$@" kmod-nft-tproxy
-fi
-if [ "$#" -gt 0 ]; then
-    apk update || fail 'could not refresh APK indexes for missing packages'
-    install_missing_packages "$@"
-fi
-# apk add leaves installed packages alone even when a managed asset was deleted.
-repair_missing_geodata
-[ -x "$XRAY_INIT" ] && [ -f "$XRAY_UCI" ] || fail 'standard OpenWrt Xray service missing'
-
-# Pass credentials via a private file, never via process arguments.
-profile_source=${profile:-$CONFIG}
-if [ "$profile_source" = - ]; then profile_source='standard input'; fi
+generate_config() {
 ucode -S - "$work/link" "$rules" "$CONFIG" "$port" "$profile_source" "$mode" "$address" > "$work/config.json" <<'UCODE'
 import { readfile } from 'fs';
 
@@ -1396,138 +730,1348 @@ print(sprintf('%J\n', {
 }));
 UCODE
 
-if ! test_xray_config "$work/config.json"; then
-    # Xray may quote credentials in other diagnostics. Extract only a geodata tag.
-    bad_tag=$(sed -nE 's/.*illegal (domain|ip) rule: ((geosite|geoip):[a-zA-Z0-9_@!-]+) > common\/geodata:.*/\2/p' "$work/xray-test.log" | head -n 1)
-    if [ -n "$bad_tag" ]; then
-        line=$(awk -v tag="$bad_tag" '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 == tag) { print NR; exit; } }' "$rules")
-        fail "$rules${line:+:$line}: tag '$bad_tag' could not be loaded from the installed ${bad_tag%%:*} database"
-    fi
-    fail "Xray validation failed; check VLESS profile ($profile_source) and routing rules ($rules)"
-fi
-prepare_runtime || fail 'firewall or routing configuration validation failed'
+}
 
-if [ "$action" = check ]; then
-    printf '%s\n' 'Xray profile, geo rules and firewall configuration validated'
-    result=0
-    if apk --timeout 15 update >&2; then
-        geo_versions || result=$?
-        xray_version || result=$?
-    else
-        printf '%s\n' 'xray-geo: could not refresh all APK indexes; checking cached versions' >&2
-        geo_versions || :
-        xray_version || :
-        result=2
-    fi
-    script_update
-    exit "$result"
-fi
-
-boot_state=disabled
-if "$XRAY_INIT" enabled; then boot_state=enabled; fi
-if [ -f "$CONFIG" ]; then
-    [ "$(uci -q get xray.config.conffiles || :)" = "$CONFIG" ] || fail 'Xray no longer uses the managed configuration'
-else
-    [ "$(uci -q get xray.enabled.enabled || :)" = 0 ] && ! "$XRAY_INIT" running || fail 'an existing Xray service is configured; review it before applying'
-    [ ! -e "$FIREWALL" ] && [ ! -e "$ROUTE" ] && [ ! -e "$HOTPLUG" ] ||
-        fail 'managed firewall or routing path already exists'
-    mkdir -p "$STATE"
-    printf '%s\n' "$boot_state" > "$BOOT_BACKUP"
-    cp -p "$XRAY_UCI" "$UCI_BACKUP.new"
-    mv -f "$UCI_BACKUP.new" "$UCI_BACKUP"
-fi
-
-if [ "$mode" = transparent ] && [ -f "$FIREWALL" ] && [ -x "$ROUTE" ] &&
-   [ "$(route_device)" != "$lan_device" ]; then
-    fail 'disable LAN interception before changing the LAN device'
-fi
-if [ "$mode" = transparent ] && route_is_legacy; then
-    route_legacy_preflight || fail 'could not migrate legacy routing entries'
-fi
-
-cat > "$work/uci.new" <<UCI
+# Saved/portable format uses only data, not a tar filesystem or shell variables.
+# Names from an archive are never used as filesystem paths.
+valid_dev() {
+    case "$1" in ''|*[!A-Za-z0-9_.-]*|.|..) return 1;; esac
+    [ "${#1}" -le 15 ]
+}
+regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+atomic_file() (
+    src=$1 dest=$2 perm=$3
+    if present "$dest"; then regular "$dest" || return 1; fi
+    if cmp -s "$src" "$dest" && [ "$(stat -c %a "$dest")" = "$perm" ]; then return 0; fi
+    stage=$(mktemp "${dest%/*}/.xray-geo.XXXXXX") || return 1
+    trap 'rm -f "$stage"' EXIT
+    cat "$src" >"$stage" && chmod "$perm" "$stage" && mv -f "$stage" "$dest"
+)
+digest() { sha256sum | cut -d ' ' -f1; }
+bounded() { regular "$1" && [ "$(wc -c <"$1")" -le 2097152 ]; }
+bundle_tool() {
+    # check, fields, extract, build, toggle or rules; never echo parse errors or secrets.
+    ucode -S - "$@" 2>/dev/null <<'BUNDLE'
+import { readfile, writefile } from 'fs';
+function ok(v) { if (!v) exit(1); }
+function text(v) { return type(v) == 'string' && length(v) <= 1048576 && index(v, '\0') < 0; }
+function shape(o, allowed) {
+    ok(type(o) == 'object');
+    for (let k in keys(o)) ok(index(allowed, k) >= 0);
+}
+function ipv4(s) {
+    if (type(s) != 'string' || !match(s, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/)) return false;
+    for (let p in split(s, '.')) if (int(p) > 255 || sprintf('%d', int(p)) != p) return false;
+    return true;
+}
+function legacy(s,d) {
+    ok(text(s));
+    let c=json(s);
+    shape(c,['log','inbounds','outbounds','routing']);
+    ok(length(c.inbounds)==1 && length(c.outbounds)>1 && type(c.routing.rules)=='array');
+    shape(c.log,['loglevel']); ok(c.log.loglevel=='warning');
+    let i=c.inbounds[0]; shape(i,['tag','listen','port','protocol','settings','streamSettings','sniffing']);
+    ok(i.tag=='lan' && i.listen==d.address && i.port==d.port);
+    if (d.mode=='transparent') {
+        ok(i.protocol=='dokodemo-door' && i.settings.followRedirect===true &&
+           i.settings.network=='tcp,udp' && i.streamSettings.sockopt.tproxy=='tproxy');
+        shape(i.settings,['network','followRedirect']); shape(i.streamSettings,['sockopt']);
+        shape(i.streamSettings.sockopt,['tproxy']);
+    } else {
+        ok(i.protocol=='socks' && i.settings.auth=='noauth' && i.settings.udp===false);
+        shape(i.settings,['auth','udp']); ok(!i.streamSettings);
+    }
+    shape(i.sniffing,['enabled','destOverride','routeOnly']);
+    let out=c.outbounds[0]; shape(out,['tag','protocol']); ok(out.tag=='direct' && out.protocol=='freedom');
+    for (let n=1;n<length(c.outbounds);n++) {
+        out=c.outbounds[n]; shape(out,['tag','protocol','settings','streamSettings']);
+        ok(out.tag==(n==1?'proxy':'proxy-'+n) && out.protocol=='vless');
+        shape(out.settings,['vnext']); ok(length(out.settings.vnext)==1);
+        let v=out.settings.vnext[0]; shape(v,['address','port','users']); ok(length(v.users)==1);
+        shape(v.users[0],['id','encryption']); ok(type(v.users[0].id)=='string' && type(v.address)=='string');
+        let st=out.streamSettings; shape(st,['network','security','xhttpSettings','tlsSettings','realitySettings']);
+        ok(st.network=='xhttp' && (st.security=='tls'||st.security=='reality'));
+        shape(st.xhttpSettings,['path','mode','host','extra']);
+        if (st.tlsSettings) shape(st.tlsSettings,['serverName','alpn','fingerprint','echConfigList','pinnedPeerCertSha256','verifyPeerCertByName']);
+        if (st.realitySettings) shape(st.realitySettings,['serverName','fingerprint','password','publicKey','shortId','spiderX','mldsa65Verify']);
+    }
+    shape(c.routing,['domainStrategy','rules','balancers']);
+    ok(c.routing.domainStrategy=='AsIs');
+    for(let r in c.routing.rules) {
+        shape(r,['type','domain','ip','outboundTag','balancerTag']);
+        ok(r.type=='field' && (r.outboundTag=='proxy'||r.balancerTag=='proxy-balancer'));
+    }
+    return c;
+}
+let op=ARGV[0], path=ARGV[1], fields=['format','version','mode','enabled','device','policy','address','port','profile','rules','legacy'];
+let d;
+if(op=='build') {
+    d={format:'xray-geo/config',version:2,enabled:ARGV[2]=='enabled',mode:ARGV[3],device:ARGV[4],
+       policy:ARGV[5],address:ARGV[6],port:int(ARGV[7]),rules:readfile(ARGV[8]),profile:readfile(ARGV[9]),legacy:null};
+    if(d.profile==null) d.legacy=readfile(ARGV[10]);
+} else {
+    let source=readfile(path); ok(text(source) || (type(source)=='string' && length(source)<=2097152));
+    // The envelope is flat. Detect duplicate fields before the JSON parser can collapse them.
+    let rest=trim(source), seen={}; ok(substr(rest,0,1)=='{'); rest=ltrim(substr(rest,1));
+    while(substr(rest,0,1)!='}') {
+        let m=match(rest,/^"([a-z]+)"[[:space:]]*:[[:space:]]*("(\\.|[^"\\])*"|true|false|null|[0-9]+)[[:space:]]*/);
+        ok(m && !seen[m[1]]); seen[m[1]]=true;
+        rest=ltrim(substr(rest,length(m[0]))); if (substr(rest,0,1)=='}') break;
+        ok(substr(rest,0,1)==','); rest=ltrim(substr(rest,1)); ok(substr(rest,0,1)!='}');
+    }
+    ok(trim(rest)=='}');
+    d=json(source); shape(d,fields);
+    // v1 interchange: only canonical legacy JSON; fail-closed was the sole historical policy.
+    if(d.version==1) { ok(d.profile==null && d.legacy!=null && (!('policy' in d)||d.policy=='fail-closed'));
+        d.version=2; d.policy='fail-closed'; d.profile=null; }
+    if(op=='toggle') d.enabled=ARGV[2]=='enabled';
+}
+for(let key in fields) ok(key in d);
+ok(d.format=='xray-geo/config' && d.version===2 && type(d.enabled)=='bool');
+ok(d.mode=='proxy'||d.mode=='transparent'); ok(d.policy=='fail-closed'||d.policy=='fail-open');
+ok(type(d.device)=='string' && match(d.device,/^[A-Za-z0-9_.-]{1,15}$/) && d.device!='.' && d.device!='..');
+ok(ipv4(d.address) && type(d.port)=='int' && d.port>=1 && d.port<=65535);
+if(d.mode=='transparent') ok(d.address=='127.0.0.1' && d.port==12347);
+else ok(d.address!='0.0.0.0' && d.address!='255.255.255.255');
+ok(text(d.rules) && (d.profile==null)!=(d.legacy==null));
+if(d.profile!=null) ok(text(d.profile) && match(d.profile,/(^|\n)[[:space:]]*vless:\/\//));
+else legacy(d.legacy,d);
+if(op=='fields') printf('%s|%s|%s|%s|%s|%d\n',d.enabled?'enabled':'disabled',d.mode,d.device,d.policy,d.address,d.port);
+else if(op=='extract') {
+    let dir=ARGV[2]; ok(writefile(dir+'/rules',d.rules)==length(d.rules));
+    if(d.profile!=null) ok(writefile(dir+'/link',d.profile)==length(d.profile));
+    else ok(writefile(dir+'/legacy',d.legacy)==length(d.legacy));
+}
+else if(op=='build'||op=='toggle'||op=='normalize') print(sprintf('%J\n',d));
+else if(op!='check') exit(1);
+BUNDLE
+}
+load_bundle() {
+    local summary
+    bounded "$1" && summary=$(bundle_tool fields "$1") || return 1
+    IFS='|' read -r desired mode lan_device failure_policy address port <<FIELDS
+$summary
+FIELDS
+}
+make_bundle() {
+    bundle_tool build - "$desired" "$mode" "$lan_device" "$failure_policy" "$address" "$port" \
+        "$rules" "$work/link" "$work/config.json" >"$work/new.bundle" &&
+        bounded "$work/new.bundle" && bundle_tool check "$work/new.bundle"
+}
+portable_backup() {
+    local input=$SAVED dest=$1
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail 'backup destination exists; choose a new file'
+    [ -s "$input" ] || { legacy_bundle || fail 'no attributable configuration to back up'; input=$work/new.bundle; }
+    bounded "$input" && bundle_tool check "$input" || fail 'invalid saved configuration; backup refused'
+    # Hard link with noclobber semantics: a symlink introduced concurrently is never followed.
+    local temp
+    case "$dest" in /*) ;; *) dest=$PWD/$dest;; esac
+    temp=$(mktemp "${dest%/*}/.xray-geo-backup.XXXXXX") || return 1
+    if cat "$input" >"$temp" && chmod 600 "$temp" && ln "$temp" "$dest"; then
+        rm -f "$temp"; printf 'Portable configuration saved (0600; contains secrets).\n'
+    else rm -f "$temp"; fail 'backup was not saved'; fi
+}
+render_uci() {
+    cat <<UCI
 config xray 'enabled'
-    option enabled '1'
+    option enabled '$1'
 
 config xray 'config'
     list conffiles '$CONFIG'
     option datadir '$ASSETS'
     option format 'json'
 UCI
+}
+classify_uci() {
+    local current stock own flag
+    if ! present "$XRAY_UCI"; then printf 'absent\n'; return; fi
+    if ! regular "$XRAY_UCI" || ! command -v uci >/dev/null ||
+       [ -n "$(uci -q changes xray 2>/dev/null || :)" ]; then printf 'foreign\n'; return; fi
+    current=$(uci -q show xray 2>/dev/null | LC_ALL=C sort) || { printf 'foreign\n'; return; }
+    stock=$(printf '%s\n' "xray.enabled=xray" "xray.enabled.enabled='0'" "xray.config=xray" \
+        "xray.config.confdir='$DEFAULT_UCI'" "xray.config.conffiles='$DEFAULT_UCI/config.json'" \
+        "xray.config.datadir='$ASSETS'" "xray.config.format='json'" | LC_ALL=C sort)
+    if [ "$current" = "$stock" ]; then
+        for flag in "$DEFAULT_UCI"/*.json; do
+            if present "$flag"; then printf 'foreign\n'; return; fi
+        done
+        printf 'stock\n'; return
+    fi
+    for flag in 0 1; do
+        own=$(printf '%s\n' "xray.enabled=xray" "xray.enabled.enabled='$flag'" "xray.config=xray" \
+            "xray.config.conffiles='$CONFIG'" "xray.config.datadir='$ASSETS'" "xray.config.format='json'" | LC_ALL=C sort)
+        if [ "$current" = "$own" ]; then printf 'managed\n'; return; fi
+    done
+    printf 'foreign\n'
+}
 
-was_running=0
-if "$XRAY_INIT" running; then
-    managed_xray_pid >/dev/null || fail 'the running Xray service does not use the managed configuration'
-    read_listener && [ "$listener_mode" = "$previous_mode" ] || fail 'running Xray configuration does not match the saved mode'
-    was_running=1
-fi
-save_runtime || fail 'could not save the previous routing and firewall state'
-save "$CONFIG" config
-save "$XRAY_UCI" uci
-save "$MODE" mode
-printf '%s\n' "$mode" > "$work/mode.new"
 
-rollback() {
-    local failed=0 rollback_guarded=0
-    trap '' HUP INT TERM
-    route_close_gate || failed=1
-    stop_xray_process || fail 'applying configuration failed; could not stop Xray for rollback'
-    remove_route || failed=1
-    restore "$XRAY_UCI" uci || failed=1
-    restore "$CONFIG" config || failed=1
-    restore "$MODE" mode || failed=1
-    restore_runtime || failed=1
-    if [ "$previous_mode" = proxy ] && { [ "$was_running" = 1 ] || [ -f "$work/firewall.old" ]; }; then
-        socks_guard_loaded || failed=1
-    fi
-    if [ "$failed" = 1 ]; then
-        "$XRAY_INIT" disable || :
-        fail 'applying configuration failed; rollback incomplete and Xray left stopped'
-    fi
-    if [ "$boot_state" = enabled ]; then
-        "$XRAY_INIT" enable || failed=1
-    else
-        "$XRAY_INIT" disable || failed=1
-    fi
-    if [ "$was_running" = 1 ]; then
-        "$XRAY_INIT" start && wait_for_xray || failed=1
-        if route_is_new && [ "$route_was_running" = 1 ] && [ ! -e "$ROUTE_PAUSED" ]; then
-            route_reconcile || failed=1
+render_keep() {
+    printf '%s\n' '# Managed by xray-geo v2.' "$STATE/" "$COMMAND" "$MANAGER" "$ROUTE" \
+        "$HOTPLUG" "$FIREWALL" "$XRAY_UCI" "$KEEP" "$START_LINK" "$STOP_LINK"
+}
+render_manager() {
+    cat <<'SCRIPT'
+#!/bin/sh /etc/rc.common
+# Managed by xray-geo v2.
+START=95
+STOP=10
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command /etc/xray-geo/manager.sh supervise
+    procd_set_param respawn 3600 5 5
+    procd_set_param term_timeout 2
+    procd_close_instance
+}
+SCRIPT
+}
+render_route_service() {
+    cat <<ROUTE_SCRIPT
+#!/bin/sh /etc/rc.common
+# Managed by xray-geo v2; compatibility control only (no second monitor).
+lan_device='$lan_device'
+start() { /etc/xray-geo/manager.sh route-start; }
+stop() { /etc/xray-geo/manager.sh route-stop; }
+ROUTE_SCRIPT
+}
+render_route_hotplug() {
+    cat <<'HOTPLUG'
+#!/bin/sh
+# Managed by xray-geo v2.
+case "${ACTION:-}" in ifup|ifupdate|ifdown) ;; *) return 0;; esac
+# A custom device may belong to a logical interface not called "lan".
+# The reconciler checks the actual saved device, intent and current sockets.
+[ -x /etc/xray-geo/manager.sh ] || return 0
+/etc/xray-geo/manager.sh hotplug >/dev/null 2>&1 &
+HOTPLUG
+}
+route_device() { sed -n "s/^lan_device='\([a-zA-Z0-9_.-][a-zA-Z0-9_.-]*\)'$/\1/p" "$ROUTE"; }
+norm_fw() {
+    sed -E 's/iifname (!= )?"[A-Za-z0-9_.-]{1,15}"/iifname \1"DEVICE"/g;
+            s/ip daddr [0-9.]+ tcp dport [0-9]+/ip daddr ADDRESS tcp dport PORT/g'
+}
+known_firewall() (
+    regular "$FIREWALL" || return 1
+    sum=$(norm_fw <"$FIREWALL" | digest)
+    case "$sum" in 266e27670144ae27e9f9ab4daf7bd6518694e86670b2e113caca171b7d36920d|8e121edbb2d5d48773e6a6a707367ecc93a1b0d00ca832cf114ddc3c81ed18a2|e0a6d46f64981f3fd6937c42cc37b8c5b92a3f187c100e4f92919fadd22c6b25) return 0;; esac
+    lan_device=DEVICE; address=192.0.2.1; port=1080
+    for mode in transparent proxy; do
+        for failure_policy in fail-open fail-closed; do
+            [ "$sum" != "$(render_firewall | norm_fw | digest)" ] || return 0
+        done
+    done
+    return 1
+)
+route_kind() {
+    local sum dev
+    if ! present "$ROUTE"; then printf 'absent\n'; return; fi
+    if regular "$ROUTE"; then
+        dev=$(route_device); if valid_dev "$dev"; then
+            sum=$(sed -E "s/^lan_device='[A-Za-z0-9_.-]+'$/lan_device='DEVICE'/" "$ROUTE" | digest)
+            case "$sum" in
+                3374d2aa0cf5babb82c4d29163bbcce0c47cd8f538279a4099866e3d400b624f|a23e7e38573a0b8bd24b0cb37e2beb1c7e12440ca9d039dfc41aef7a54e529c3|c13041a3745c072dd104a54f5fd90d4f4e82a286ba9682dc521569421796571c)
+                    if grep -Fqx 'START=18' "$ROUTE"; then printf 'legacy\n'; else printf 'v14\n'; fi
+                    return;;
+            esac
+            if (lan_device=$dev; render_route_service) | cmp -s - "$ROUTE"; then printf 'v2\n'; return; fi
         fi
     fi
-    [ "$failed" = 0 ] || fail 'applying configuration failed; rollback incomplete'
-    [ "$rollback_guarded" = 0 ] || fail 'applying configuration failed; previous routing service restored with interception blocked'
-    fail 'applying configuration failed; previous files restored'
+    printf 'foreign\n'
+}
+known_hot() {
+    regular "$HOTPLUG" || return 1
+    case "$(digest <"$HOTPLUG")" in 74792742763807b6408b0cc913c9f50676638a71a2271c2e8c481c17ae593a1f) return 0;; esac
+    render_route_hotplug | cmp -s - "$HOTPLUG"
+}
+known_cli() {
+    regular "$1" || return 1
+    if [ -f "$0" ] && cmp -s "$0" "$1"; then return 0; fi
+    local sum
+    sum=$(digest <"$1")
+    case "$sum" in 049ee8f4d0260e34615064bb674fef0106d1fbe1af28cc9029b3ce6dc2e99215|079086129b2841d5b31a5945760bcee41736f2bf6fbc0bad73192401af065de2|0ba80fcb664d0260d721cc67bd95867c2da74ab4eb7d2d05d0b59a12c6589d71|0efce13eb2b5e930406053c514dd9eeb048924249d433fea99e73aa48026622f|2b110d7bbf0ba9cb045ccecd7c62f8d32ca36385f619c345f2ca1f851631cb97|2d0edf06e52435bfe21b86d43192e220df55499a38f9a813bc763be19a0b6e57|5b92077c2a6869995267d66e3739f95e5a76734987730f49ab96416d06344cd0|5c26dae6017e1bf9f88429f7734216a52223453376257c0ec2f003243a6c03df|6ef7effa46b744d44ab71a3a77cb53adc613a4dc48dea139d4d3fc4914c91f57|b1c92dd5609e7c17d293be63e4e539f34658e8171dbdd75f818a607522827604|b82a5817a50c3aba459ec6b8406b965ae9c8f97056b4af3afc16c2dc2a72e30d|c5c6d0ca48f2006f76c8219cac371fc82f8c10a2f9a08e46270d25c3fa81a78f|d624e9d1e2e33edc25d4a0cc215406d6d02363d2b264a361ff69a6e125e36c34|ddc1c55935fda4f6c4ffb6a9b4e5a3d6ec7de59349045e1978c6f2581c39f38f|df2811ef064dd985f6574d69000346429509e5e27ee166c20737dad0c9a75d43|e6dd9f8eae0f344d9acbe461ba745c917a838cbd318abb7af7de00d7950a2a20) return 0;; esac
+    if regular "$STATE/.update/candidate.sha256" && [ "$sum" = "$(cat "$STATE/.update/candidate.sha256")" ]; then return 0; fi
+    regular "$STATE/engine.sha256" && [ "$sum" = "$(cat "$STATE/engine.sha256")" ]
+}
+badpath() { printf 'configuration conflict: %s (%s); move aside the foreign item after review; run doctor\n' "$1" "$2" >&2; return 1; }
+path_checks() {
+    local f
+    if present "$STATE"; then [ -d "$STATE" ] && [ ! -L "$STATE" ] || { badpath "$STATE" 'not a private directory'; return 1; }; fi
+    for f in "$SAVED" "$CONFIG" "$STATE/rules.txt" "$MODE" "$UCI_BACKUP" "$BOOT_BACKUP" "$PACKAGES" "$STATE/engine.sha256"; do
+        ! present "$f" || regular "$f" || { badpath "$f" 'not a regular file'; return 1; }
+    done
+    ! present "$FIREWALL" || known_firewall || { badpath "$FIREWALL" 'not an exact xray-geo template'; return 1; }
+    [ "$(route_kind)" != foreign ] || { badpath "$ROUTE" 'unknown script'; return 1; }
+    ! present "$HOTPLUG" || known_hot || { badpath "$HOTPLUG" 'unknown hotplug handler'; return 1; }
+    ! present "$MANAGER" || { regular "$MANAGER" && render_manager | cmp -s - "$MANAGER"; } || { badpath "$MANAGER" 'unknown init script'; return 1; }
+    ! present "$KEEP" || { regular "$KEEP" && render_keep | cmp -s - "$KEEP"; } || { badpath "$KEEP" 'not this keep list'; return 1; }
+    ! present "$ENGINE" || known_cli "$ENGINE" || { badpath "$ENGINE" 'unverified executable'; return 1; }
+    if present "$COMMAND"; then
+        known_cli "$COMMAND" || { [ -L "$COMMAND" ] && [ "$(readlink "$COMMAND")" = "$ENGINE" ]; } ||
+            { badpath "$COMMAND" 'not the registered program'; return 1; }
+    fi
+    for f in "$RC"/[SK][0-9][0-9]xray-geo "$RC"/[SK][0-9][0-9]xray-geo-route; do
+        present "$f" || continue
+        [ -L "$f" ] && [ "$(readlink "$f")" = "../init.d/${f##*/???}" ] ||
+            { badpath "$f" 'foreign rc.d entry'; return 1; }
+    done
+}
+# Inspect only our namespace. Never print table JSON (other apps' rules can contain private addresses).
+live_checks() {
+    local table legacy=0
+    [ -x /usr/sbin/nft ] || return 0
+    table=$(/usr/sbin/nft -j list table inet fw4 2>/dev/null) || {
+        table=$(/usr/sbin/nft list tables 2>/dev/null) || return 1
+        ! printf '%s\n' "$table" | grep -Fxq 'table inet fw4'; return
+    }
+    if [ -f "$FIREWALL" ] && known_firewall && ! grep -Fxq '# Managed by xray-geo v2.' "$FIREWALL" &&
+       { [ "$(classify_uci)" = managed ] || (load_bundle "$SAVED" 2>/dev/null && grep -Fq "iifname != \"$lan_device\"" "$FIREWALL") ||
+         { [ -n "${restore_evidence:-}" ] && (load_bundle "$restore_evidence" && grep -Fq "iifname != \"$lan_device\"" "$FIREWALL"); }; }; then legacy=1; fi
+    printf '%s\n' "$table" | ucode -S -e '
+import { readfile } from "fs";
+let table=json(readfile("/dev/stdin")).nftables, old=ARGV[0]=="1", kinds={}, body={};
+let names=["xray_geo_tproxy","xray_geo_prerouting","xray_geo_forward_guard","xray_geo_socks_input"];
+for(let item in table) {
+ let c=item.chain;
+ if(c && index(names,c.name)>=0) {
+   if(c.comment!="xray-geo:v2" && !(old && !c.comment)) exit(1);
+   kinds[c.name]=c.comment=="xray-geo:v2"?"v2":"old";
+ }
+ let r=item.rule;
+ if(r && index(names,r.chain)>=0) {
+   if(r.comment=="xray-geo:v2") continue;
+   if(!old || r.comment) exit(1);
+   if(!body[r.chain]) body[r.chain]=[];
+   push(body[r.chain],r);
+ }
+}
+for(let n in keys(body)) {
+ if(kinds[n]!="old") exit(1);
+ let rows=body[n];
+ if(n=="xray_geo_tproxy"||n=="xray_geo_socks_input"||n=="xray_geo_forward_guard") {
+   if(length(rows)>1) exit(1);
+ } else if(n=="xray_geo_prerouting" && length(rows)!=8) exit(1);
+ for(let row in rows) {
+   for(let ex in row.expr) {
+     let k=keys(ex)[0];
+     if(index(["match","counter","return","drop","jump","tproxy","mangle","accept"],k)<0) exit(1);
+     if(k=="jump" && ex.jump.target!="xray_geo_tproxy") exit(1);
+     if(k=="tproxy" && (ex.tproxy.port!=12347 || ex.tproxy.addr!="127.0.0.1")) exit(1);
+   }
+ }
+}
+' "$legacy" 2>/dev/null || { badpath 'inet fw4 / xray_geo_*' 'unowned live chain or rule'; return 1; }
+}
+service_ownership() {
+    local service
+    command -v ubus >/dev/null || { [ ! -e "$XRAY_INIT" ]; return; }
+    service=$(ubus call service list '{"name":"xray"}' 2>/dev/null) || return 1
+    printf '%s\n' "$service" | ucode -S -e '
+import { readfile } from "fs"; let x=json(readfile("/dev/stdin")).xray;
+if(x==null) exit(0); let i=x.instances; if(i==null) exit(0);
+for(let name in keys(i)) {
+  if(name!="xray") exit(1);
+  let argv=i[name].command, expected=[ARGV[0],"run","-config",ARGV[1],"-format","json"];
+  if(type(argv)!="array" || length(argv)!=length(expected)) exit(1);
+  for(let n=0;n<length(expected);n++) if(argv[n]!=expected[n]) exit(1);
+}
+' /usr/bin/xray "$CONFIG" 2>/dev/null
+}
+preflight() {
+    path_checks || return 1
+    uci_kind=$(classify_uci)
+    [ "$uci_kind" != foreign ] || { badpath "$XRAY_UCI" 'unexpected sections, conffiles, confdir, options, enabled stock instance or pending UCI edits'; return 1; }
+    service_ownership || { badpath "$XRAY_INIT" 'unknown procd instance/command or unavailable service inventory'; return 1; }
+    live_checks
+}
+safe_link() {
+    local dest=$1 target=$2 tmp
+    [ ! -L "$dest" ] || [ "$(readlink "$dest")" != "$target" ] || return 0
+    tmp=$(mktemp -d "${dest%/*}/.xray-geo.XXXXXX") || return 1
+    if ln -s "$target" "$tmp/entry" && mv -f "$tmp/entry" "$dest"; then rmdir "$tmp"; else rm -f "$tmp/entry"; rmdir "$tmp"; return 1; fi
+}
+rc_links() {
+    local f
+    for f in "$RC"/[SK][0-9][0-9]xray-geo "$RC"/[SK][0-9][0-9]xray-geo-route; do
+        [ -L "$f" ] || continue
+        [ "$(readlink "$f")" = "../init.d/${f##*/???}" ] || return 1
+        if [ "$desired" = enabled ] && { [ "$f" = "$START_LINK" ] || [ "$f" = "$STOP_LINK" ]; }; then continue; fi
+        rm -f "$f" || return 1
+    done
+    if [ "$desired" = enabled ]; then
+        safe_link "$START_LINK" '../init.d/xray-geo' && safe_link "$STOP_LINK" '../init.d/xray-geo'
+    fi
+}
+ensure_scaffold() {
+    local src=${1:-$0}
+    mkdir -p "$STATE" "${KEEP%/*}" "${HOTPLUG%/*}" "${MANAGER%/*}" "${COMMAND%/*}" "$RC" "${FIREWALL%/*}" "$RUN" || return 1
+    chmod 700 "$STATE" "$RUN" || return 1
+    if [ ! -f "$ENGINE" ] || ! cmp -s "$src" "$ENGINE"; then atomic_file "$src" "$ENGINE" 755 || return 1; fi
+    digest <"$ENGINE" >"$work/engine.sum" && atomic_file "$work/engine.sum" "$STATE/engine.sha256" 600 &&
+        safe_link "$COMMAND" "$ENGINE" || return 1
+    render_manager >"$work/manager" && atomic_file "$work/manager" "$MANAGER" 755 &&
+        render_keep >"$work/keep" && atomic_file "$work/keep" "$KEEP" 644 &&
+        render_route_hotplug >"$work/hotplug" && atomic_file "$work/hotplug" "$HOTPLUG" 644 &&
+        rc_links
 }
 
-activate() {
-    mkdir -p "$STATE" || return 1
-    if [ "$previous_mode" = proxy ] || [ "$mode" = proxy ]; then
-        stop_xray_process || return 1
-    fi
-    install_firewall || return 1
+
+render_firewall() {
+    local verdict=drop
+    [ "${failure_policy:-fail-closed}" != fail-open ] || verdict=return
+    printf '# Managed by xray-geo v2.\n'
     if [ "$mode" = proxy ]; then
-        remove_route && rm -f "$ROUTE" || return 1
-    fi
-    install_file "$work/config.json" "$CONFIG" 600 || return 1
-    install_file "$work/uci.new" "$XRAY_UCI" 600 || return 1
-    if "$XRAY_INIT" running; then
-        "$XRAY_INIT" restart || return 1
+        cat <<NFT
+chain xray_geo_socks_input {
+    type filter hook input priority filter - 1; policy accept;
+    comment "xray-geo:v2";
+    iifname != "$lan_device" ip daddr $address tcp dport $port counter drop comment "xray-geo:v2"
+}
+NFT
     else
-        "$XRAY_INIT" start || return 1
-    fi
-    wait_for_xray && "$XRAY_INIT" enable || return 1
-    install_file "$work/mode.new" "$MODE" 600 || return 1
-    if [ "$mode" = transparent ]; then
-        install_route_runtime && route_reconcile || return 1
-    fi
+        cat <<NFT
+chain $TPROXY_CHAIN {
+    comment "xray-geo:v2";
 }
 
-trap rollback HUP INT TERM
-activate || rollback
-trap - HUP INT TERM
-if [ "$mode" = proxy ]; then
-    printf 'Xray SOCKS5 enabled on %s:%s (%s)\n' "$address" "$port" "$lan_device"
-else
-    printf 'Xray LAN interception enabled on %s\n' "$lan_device"
+chain xray_geo_prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    comment "xray-geo:v2";
+    iifname != "$lan_device" return comment "xray-geo:v2"
+    meta nfproto != ipv4 return comment "xray-geo:v2"
+    fib daddr type local return comment "xray-geo:v2"
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return comment "xray-geo:v2"
+    udp dport 53 return comment "xray-geo:v2"
+    tcp dport 53 return comment "xray-geo:v2"
+    meta l4proto { tcp, udp } jump $TPROXY_CHAIN comment "xray-geo:v2"
+    meta l4proto { tcp, udp } counter $verdict comment "xray-geo:v2"
+}
+
+chain xray_geo_forward_guard {
+    type filter hook forward priority filter - 1; policy accept;
+    comment "xray-geo:v2";
+    iifname "$lan_device" meta nfproto ipv4 meta mark & $route_mark == $route_mark counter drop comment "xray-geo:v2"
+}
+NFT
+    fi
+}
+guard_present() {
+    local preroute forward verdict=drop
+    if [ "$mode" = proxy ]; then socks_guard_loaded; return; fi
+    [ "${failure_policy:-fail-closed}" != fail-open ] || verdict=return
+    /usr/sbin/nft list chain inet fw4 "$TPROXY_CHAIN" >/dev/null 2>&1 || return 1
+    preroute=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_prerouting 2>/dev/null) &&
+        forward=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_forward_guard 2>/dev/null) || return 1
+    printf '%s\n' "$preroute" | awk -v d="$lan_device" -v v="$verdict" '
+        index($0, "iifname != \"" d "\" return") { device++ }
+        /meta l4proto .* jump xray_geo_tproxy/ { jump=NR }
+        /meta l4proto .* counter / && index($0, " " v " comment \"xray-geo:v2\"") { fallback=NR }
+        END { exit !(device==1 && jump && fallback>jump) }' &&
+    printf '%s\n' "$forward" | awk -v d="$lan_device" '
+        index($0, "iifname \"" d "\"") && /meta mark/ && /(0x40000000|1073741824)/ && / counter / && / drop comment "xray-geo:v2"/ { guard++ }
+        END { exit !(guard==1) }'
+}
+ensure_guard() {
+    local changed=0
+    render_firewall >"$work/guard" || return 1
+    if ! cmp -s "$work/guard" "$FIREWALL"; then
+        if [ -x /usr/sbin/nft ]; then
+            { printf 'table inet xray_geo_check_%s {\n' "$$"; cat "$work/guard"; printf '}\n'; } >"$work/nft.check"
+            /usr/sbin/nft -c -f "$work/nft.check" >/dev/null 2>&1 || { note 'nft syntax/capability check failed; guard not replaced'; return 1; }
+        fi
+        atomic_file "$work/guard" "$FIREWALL" 644 || return 1
+        changed=1
+    fi
+    if [ "$changed" = 0 ] && guard_present; then return 0; fi
+    command -v fw4 >/dev/null && [ -x /usr/sbin/nft ] ||
+        { note "cannot enforce $failure_policy: firewall4/nft unavailable; safe include staged"; return 1; }
+    note 'restoring firewall configuration'
+    fw4 check >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 && guard_present ||
+        { note 'firewall4 did not load the saved guard; enforcement unverified'; return 1; }
+}
+remove_guard() {
+    if [ -f "$FIREWALL" ]; then
+        known_firewall || return 1
+        cp -p "$FIREWALL" "$work/prior.nft" && rm "$FIREWALL" || return 1
+        if ! fw4 check >/dev/null 2>&1 || ! fw4 reload >/dev/null 2>&1; then
+            atomic_file "$work/prior.nft" "$FIREWALL" 644
+            return 1
+        fi
+    elif [ -x /usr/sbin/nft ] && /usr/sbin/nft list chains 2>/dev/null | awk '$1=="table" {inside=($2=="inet" && $3=="fw4")} inside && $1=="chain" && $2~/^xray_geo_(tproxy|prerouting|forward_guard|socks_input)$/ {found=1} END{exit !found}'; then
+        # The include may already have disappeared. Existing named chains passed live_checks.
+        fw4 check >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || return 1
+    fi
+}
+base_missing() {
+    local cmd
+    for cmd in apk uci ubus jsonfilter ucode; do command -v "$cmd" >/dev/null || printf '%s\n' "$cmd"; done
+    if command -v ucode >/dev/null && ! ucode -S -e 'import { readfile } from "fs";' >/dev/null 2>&1; then printf 'ucode-mod-fs\n'; fi
+}
+bootstrap_base() {
+    local missing="$1" pkg
+    command -v apk >/dev/null || { note 'APK unavailable; restore OpenWrt package management before repair'; return 1; }
+    apk --timeout 15 update >/dev/null || return 1
+    for pkg in $missing; do
+        if apk info -e "$pkg" >/dev/null 2>&1; then apk --timeout 15 fix "$pkg" || return 1
+        else apk --timeout 15 add "$pkg" || return 1; fi
+    done
+    [ -z "$(base_missing)" ]
+}
+deps_missing() {
+    local pkg
+    command -v apk >/dev/null || { printf 'apk\n'; return; }
+    command -v uci >/dev/null || printf 'uci\n'
+    command -v ubus >/dev/null || printf 'ubus\n'
+    command -v jsonfilter >/dev/null || printf 'jsonfilter\n'
+    command -v ucode >/dev/null || printf 'ucode\n'
+    apk info -e ucode-mod-fs >/dev/null 2>&1 || printf 'ucode-mod-fs\n'
+    command -v fw4 >/dev/null || printf 'firewall4\n'
+    [ -x /usr/sbin/nft ] && apk info -e nftables-json >/dev/null 2>&1 || printf 'nftables-json\n'
+    command -v xray >/dev/null && [ -x "$XRAY_INIT" ] || printf 'xray-core\n'
+    [ -s "$ASSETS/geoip.dat" ] || printf 'v2ray-geoip\n'
+    [ -s "$ASSETS/geosite.dat" ] || printf 'v2ray-geosite\n'
+    if [ "$mode" = transparent ]; then
+        for pkg in ip-full kmod-nft-tproxy; do apk info -e "$pkg" >/dev/null 2>&1 || printf '%s\n' "$pkg"; done
+    fi
+}
+get_deps() {
+    local missing pkg
+    missing=$(deps_missing)
+    [ -n "$missing" ] || return 0
+    for pkg in $missing; do note "dependency $pkg missing"; done
+    [ "$1" = install ] || return 1
+    command -v apk >/dev/null && apk --timeout 15 update >/dev/null ||
+        { note 'APK indexes unavailable; fix connectivity, then run repair'; return 1; }
+    # Only explicit repair/apply can install packages. Never apk upgrade the system.
+    set --
+    for pkg in $missing; do
+        if apk info -e "$pkg" >/dev/null 2>&1; then
+            apk --timeout 15 fix "$pkg" >/dev/null || return 1
+        else set -- "$@" "$pkg"; fi
+    done
+    [ "$#" = 0 ] || install_missing_packages "$@"
+    [ -z "$(deps_missing)" ]
+}
+healthy_listeners() {
+    local listener_address listener_port listener_mode listener_socket
+    read_listener && [ "$listener_mode" = "$mode" ] && [ "$listener_address" = "$address" ] &&
+        [ "$listener_port" = "$port" ] && xray_listening tcp &&
+        { [ "$mode" != transparent ] || xray_listening udp; }
+}
+gate_present() {
+    /usr/sbin/nft -j list chain inet fw4 "$TPROXY_CHAIN" 2>/dev/null | ucode -S -e '
+import { readfile } from "fs";
+let nft=json(readfile("/dev/stdin")).nftables, count=0;
+for(let obj in nft) {
+ let r=obj.rule; if(!r) continue;
+ if(r.chain!="xray_geo_tproxy"||r.comment!="xray-geo:v2") exit(1);
+ let proxy=false,mark=false,accept=false;
+ for(let e in r.expr) {
+    if(e.tproxy) proxy=e.tproxy.addr=="127.0.0.1" && e.tproxy.port==12347;
+    if(e.mangle) { let b=e.mangle.value?.["|"];
+      mark=e.mangle.key?.meta?.key=="mark" && type(b)=="array" &&
+           b[0]?.meta?.key=="mark" && (b[1]==1073741824||b[1]=="0x40000000"); }
+    if("accept" in e) accept=true;
+ }
+ if(!proxy||!mark||!accept) exit(1); count++;
+}
+exit(count==1?0:1);' 2>/dev/null
+}
+generation_signature() {
+    # "Listening on the right port" does not prove which same-mode configuration
+    # the process loaded. A RAM-only acknowledgement is bound to this PID and
+    # both the committed inputs and the installed Xray configuration.
+    local pid sums
+    regular "$SAVED" && regular "$CONFIG" || return 1
+    pid=$(managed_xray_pid) && sums=$(sha256sum "$SAVED" "$CONFIG" 2>/dev/null) || return 1
+    printf '%s\n%s\n' "$pid" "$sums"
+}
+generation_current() {
+    local sig
+    regular "$RUN/active.generation" && sig=$(generation_signature) &&
+        [ "$sig" = "$(cat "$RUN/active.generation")" ]
+}
+acknowledge_generation() {
+    generation_signature >"$work/current.generation" &&
+        atomic_file "$work/current.generation" "$RUN/active.generation" 600
+}
+disabled_runtime_dirty() {
+    local f lines line
+    if present "$MANAGER" && ! { regular "$MANAGER" && render_manager | cmp -s - "$MANAGER"; }; then return 0; fi
+    if present "$FIREWALL" || present "$ROUTE" || present "$START_LINK" ||
+       present "$STOP_LINK" || present "$RUN/active.generation" ||
+       { [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; } ||
+       managed_xray_pid >/dev/null 2>&1; then return 0; fi
+    if [ "$(classify_uci)" = managed ]; then
+        [ "$(uci -q get xray.enabled.enabled)" = 0 ] || return 0
+        for f in "$RC"/[SK][0-9][0-9]xray; do
+            if [ -L "$f" ] && [ "$(readlink "$f")" = '../init.d/xray' ]; then return 0; fi
+        done
+    fi
+    if command -v ip >/dev/null && apk info -e ip-full >/dev/null 2>&1; then
+        lines=$(route_rules) || return 0
+        while IFS= read -r line; do if route_rule_matches "$line" owned; then return 0; fi; done <<RULES
+$lines
+RULES
+        lines=$(route_routes) || return 0
+        while IFS= read -r line; do if route_entry_matches "$line" owned; then return 0; fi; done <<ROUTES
+$lines
+ROUTES
+    fi
+    if [ -x /usr/sbin/nft ] && /usr/sbin/nft -j list table inet fw4 2>/dev/null |
+        jsonfilter -e '@.nftables[@.rule.comment="xray-geo:v2"].rule.chain' 2>/dev/null |
+        grep -Eq '^xray_geo_(tproxy|prerouting|forward_guard|socks_input)$'; then return 0; fi
+    return 1
+}
+close_verifiable_unsafe_gate() {
+    # A conflict in someone else's UCI must not keep an old interception running
+    # after our listener/route dies. Touch only a proven v2 gate; never a foreign chain.
+    if [ "$mode" = transparent ] && [ -f "$FIREWALL" ] && [ -x /usr/sbin/nft ] &&
+       grep -Fxq '# Managed by xray-geo v2.' "$FIREWALL" && known_firewall &&
+       { ! healthy_listeners || ! route_ready || ! generation_current; } && gate_present; then
+        route_close_gate
+    fi
+}
+route_reconcile() {
+    local state
+    if ! [ -d "$SYSNET/$lan_device" ]; then
+        route_close_gate || return 1
+        note "LAN device $lan_device is unavailable; waiting for hotplug"; return 1
+    fi
+    if ! route_ready; then
+        route_close_gate || return 1
+        note 'restoring policy routing'
+        route_ensure || return 1
+    fi
+    if ! healthy_listeners; then
+        route_close_gate || return 1
+        note 'waiting for the transparent Xray listeners (TCP and UDP)'; return 1
+    fi
+    if gate_present; then return 0; fi
+    # Recheck routing after the socket checks; a foreign route is never replaced.
+    route_ready && route_open_gate
+}
+verify_routes() {
+    local rules routes
+    rules=$(route_rules) && routes=$(route_routes) || return 1
+    { [ -z "$rules" ] || route_rule_matches "$rules" owned; } &&
+        { [ -z "$routes" ] || route_entry_matches "$routes" owned; } ||
+        { badpath 'ip -4 rule pref 90 / table 190' 'foreign or overlapping routing entries'; return 1; }
+}
+stop_legacy() {
+    local kind=$1 old dev
+    if [ "$kind" = v14 ]; then
+        # No rc.common disable: it blindly removes *all* links sharing a basename.
+        if "$ROUTE" running >/dev/null 2>&1; then "$ROUTE" unwatch || return 1; fi
+    elif [ "$kind" = legacy ] && command -v ip >/dev/null; then
+        old=$lan_device; dev=$(route_device) || return 1
+        lan_device=$dev
+        route_legacy_preflight && route_remove_legacy || { lan_device=$old; return 1; }
+        lan_device=$old
+    fi
+}
+set_uci() {
+    local flag=$1
+    case "$(classify_uci)" in stock|absent|managed) ;; *) return 1;; esac
+    render_uci "$flag" >"$work/xray.uci" && atomic_file "$work/xray.uci" "$XRAY_UCI" 600
+}
+disable_native_boot() {
+    # Never call the package's rc.common disable with unchecked links.
+    local f
+    for f in "$RC"/[SK][0-9][0-9]xray; do
+        present "$f" || continue
+        [ -L "$f" ] && [ "$(readlink "$f")" = '../init.d/xray' ] || { badpath "$f" 'not the packaged Xray boot link'; return 1; }
+    done
+    for f in "$RC"/[SK][0-9][0-9]xray; do [ ! -L "$f" ] || rm "$f" || return 1; done
+}
+deactivate_v2() {
+    local kind old rest
+    kind=$(route_kind)
+    if [ "$(classify_uci)" = managed ]; then
+        if [ -x "$XRAY_INIT" ]; then stop_xray_process || return 1; fi
+        disable_native_boot && set_uci 0 || return 1
+    fi
+    remove_guard || return 1
+    stop_legacy "$kind" || return 1
+    if command -v ip >/dev/null; then
+        if [ "$kind" != absent ]; then old=$lan_device; lan_device=$(route_device); else old=$lan_device; fi
+        # Without ip-full the tagged path cannot have been installed on this boot. If the
+        # kernel nevertheless has relevant state, keep it and report rather than guess.
+        if apk info -e ip-full >/dev/null 2>&1; then route_remove_owned || return 1
+        elif ip -4 rule show 2>/dev/null | grep -q '^90:'; then note 'ip-full required to inspect priority 90'; return 1; fi
+        lan_device=$old
+    fi
+    rm -f "$ROUTE" "$ROUTE_PAUSED"
+    rc_links
+}
+materialize() {
+    local rules profile_source
+    rm -f "$work/link" "$work/legacy"
+    bundle_tool extract "$SAVED" "$work" || return 1
+    if [ -f "$work/legacy" ]; then cp "$work/legacy" "$work/config.json" || return 1
+    else rules=$work/rules; profile_source='saved profile'; generate_config >/dev/null || return 1; fi
+    # Never overwrite pending user edits to rules.txt simply because of a reboot.
+    [ -f "$STATE/rules.txt" ] || atomic_file "$work/rules" "$STATE/rules.txt" 600 || return 1
+    printf '%s\n' "$mode" >"$work/mode" && atomic_file "$work/mode" "$MODE" 600
+}
+start_monitor() {
+    [ "$desired" = enabled ] || return 0
+    regular "$MANAGER" && render_manager | cmp -s - "$MANAGER" || { badpath "$MANAGER" 'unknown supervisor'; return 1; }
+    # procd creates exactly one named instance; only request start when it is absent.
+    "$MANAGER" running >/dev/null 2>&1 || "$MANAGER" start >/dev/null 2>&1
+}
+reconcile() {
+    local pkgmode=$1 kind changed=0 old mayinstall=$1
+    load_bundle "$SAVED" || { note 'invalid saved configuration: restore a known backup'; return 1; }
+    close_verifiable_unsafe_gate || return 1
+    preflight || return 1
+    kind=$(route_kind)
+    # Save the old device before replacing a route shim or switching modes.
+    if [ "$kind" != absent ]; then old=$(route_device); else old=$lan_device; fi
+    local source=$ENGINE
+    [ -f "$source" ] || source=$0
+    ensure_scaffold "${engine_source:-$source}" || return 1
+    if [ "$mode" = transparent ] && [ -f "$FIREWALL" ] && [ -x /usr/sbin/nft ] &&
+       [ "$uci_kind" = managed ] && route_guarded && { ! healthy_listeners || ! route_ready; }; then
+        route_close_gate || return 1
+    fi
+    if [ "$desired" = disabled ]; then
+        if [ "$pkgmode" = install ]; then
+            local dep
+            for dep in $(deps_missing); do note "dependency $dep missing (disabled; no activation required)"; done
+        fi
+        deactivate_v2 && rm -f "$RUN/active.generation" || return 1
+        materialize && atomic_file "$work/config.json" "$CONFIG" 600 || return 1
+        return 0
+    fi
+    if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" running >/dev/null 2>&1; then
+        if ! read_listener || [ "$listener_mode" != "$mode" ] ||
+           { [ "$mode" = proxy ] && { [ "$listener_port" != "$port" ] || [ "$listener_address" != "$address" ]; }; }; then
+            stop_xray_process || return 1
+        fi
+    fi
+    # Stage a fallback *without* a tproxy instruction before dependencies/routing.
+    # After an fw4 reload this chain is deliberately empty until verified.
+    if ! ensure_guard; then
+        if command -v fw4 >/dev/null && [ -x /usr/sbin/nft ]; then return 1; fi
+        get_deps "$pkgmode" && preflight && ensure_guard || return 1
+        mayinstall=check
+    fi
+    if ! get_deps "$mayinstall"; then route_close_gate || :; return 1; fi
+    capture_stock || return 1
+    stop_legacy "$kind" || return 1
+    if [ "$kind" != absent ] && { [ "$mode" = proxy ] || [ "$old" != "$lan_device" ]; }; then
+        (lan_device=$old; route_remove_owned) || return 1
+    fi
+    if [ "$mode" = transparent ]; then
+        verify_routes || { route_close_gate || :; return 1; }
+        render_route_service >"$work/route" && atomic_file "$work/route" "$ROUTE" 755 || return 1
+    else rm -f "$ROUTE" "$ROUTE_PAUSED"; fi
+    materialize || return 1
+    if ! cmp -s "$work/config.json" "$CONFIG" || ! generation_current; then changed=1; fi
+    if [ "$changed" = 1 ] || ! healthy_listeners; then
+        test_xray_config "$work/config.json" || { note 'Xray rejected saved config; check geodata/profile (diagnostic redacted)'; return 1; }
+    fi
+    atomic_file "$work/config.json" "$CONFIG" 600 && set_uci 1 && disable_native_boot || return 1
+    [ -d "$SYSNET/$lan_device" ] || { note "LAN device $lan_device is unavailable"; route_close_gate || :; return 1; }
+    if [ "$mode" = transparent ] && [ ! -f "$ROUTE_PAUSED" ]; then
+        route_ready || { route_close_gate && route_ensure; } || return 1
+    fi
+    if [ "$changed" = 1 ] || ! healthy_listeners; then
+        if [ "$mode" = transparent ]; then route_close_gate || return 1; fi
+        if "$XRAY_INIT" running >/dev/null 2>&1; then
+            managed_xray_pid >/dev/null && "$XRAY_INIT" restart || return 1
+        else "$XRAY_INIT" start || return 1; fi
+        wait_for_xray || { note 'Xray did not open the required managed sockets'; return 1; }
+    fi
+    if [ "$mode" = transparent ] && [ ! -e "$ROUTE_PAUSED" ]; then route_reconcile || return 1; fi
+    healthy_listeners && guard_present && acknowledge_generation || return 1
+    return 0
+}
+
+
+legacy_bundle() {
+    local listener_address listener_port listener_mode listener_socket dev= evidence=0
+    regular "$CONFIG" && bounded "$CONFIG" && read_listener || return 1
+    [ "$(classify_uci)" != managed ] || evidence=1
+    if [ -f "$FIREWALL" ] && known_firewall; then evidence=1; fi
+    case "$(route_kind)" in legacy|v14) evidence=1;; esac
+    [ "$evidence" = 1 ] || { note 'legacy config.json alone does not establish ownership; restore an external backup'; return 1; }
+    mode=$listener_mode; address=$listener_address; port=$listener_port; failure_policy=fail-closed
+    if [ -f "$MODE" ] && [ "$(cat "$MODE")" != "$mode" ]; then note 'legacy mode disagrees with saved Xray inbound'; return 1; fi
+    if [ -f "$ROUTE" ]; then dev=$(route_device); fi
+    if [ -f "$FIREWALL" ]; then
+        local nftdev
+        nftdev=$(sed -n 's/^ *iifname != "\([^"]*\)".*/\1/p' "$FIREWALL")
+        [ -z "$dev" ] || [ "$dev" = "$nftdev" ] || { note 'legacy LAN names disagree; review firewall and init script'; return 1; }
+        dev=$nftdev
+    fi
+    lan_device=${requested_device:-$dev}
+    valid_dev "$lan_device" || { note 'legacy LAN device unknown; use repair --lan-device DEVICE with the original name'; return 1; }
+    desired=${requested_state:-}
+    if [ -z "$desired" ]; then
+        if [ -f "$FIREWALL" ] && { managed_xray_pid >/dev/null 2>&1 || [ -L "$RC/S99xray" ] || [ -L "$RC/S99xray-geo-route" ] || [ -L "$RC/S18xray-geo-route" ]; }; then
+            desired=enabled
+        else
+            note 'legacy enabled/disabled intent is ambiguous; use repair --state disabled or --state enabled'
+            return 1
+        fi
+    fi
+    # Old installers never saved original links or external rule filenames. Preserve
+    # canonical config bytes and the effective rules; never substitute an empty rules.txt.
+    cp "$CONFIG" "$work/config.json" || return 1
+    ucode -S -e '
+import { readfile } from "fs"; let c=json(readfile(ARGV[0]));
+for(let r in c.routing.rules) for(let value in (r.domain || r.ip || [])) printf("%s\n",value);
+' "$CONFIG" >"$work/legacy.rules" 2>/dev/null || return 1
+    rules=$work/legacy.rules
+    rm -f "$work/link"
+    make_bundle
+}
+capture_stock() {
+    # Never export/import these machine-local backups in portable backup/restore.
+    if [ "$(classify_uci)" = stock ] && [ ! -f "$UCI_BACKUP" ]; then
+        local prior=disabled
+        if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" enabled; then prior=enabled; fi
+        printf '%s\n' "$prior" >"$work/prior.boot"
+        atomic_file "$work/prior.boot" "$BOOT_BACKUP" 600 && atomic_file "$XRAY_UCI" "$UCI_BACKUP" 600
+    fi
+}
+guard_orphan() {
+    # Need a byte-exact historical template AND a matching UCI target. A filename
+    # or generic chain name never authorizes modifying a third party's firewall.
+    [ "$(classify_uci)" = managed ] && regular "$FIREWALL" && known_firewall &&
+        grep -Fq 'tproxy ip to 127.0.0.1:12347' "$FIREWALL" || return 0
+    lan_device=$(sed -n 's/^ *iifname != "\([^"]*\)".*/\1/p' "$FIREWALL")
+    valid_dev "$lan_device" || return 1
+    mode=transparent; failure_policy=fail-closed; address=127.0.0.1; port=$PORT
+    ensure_guard && route_close_gate
+}
+verify_keep() {
+    local list f
+    command -v sysupgrade >/dev/null || { note 'sysupgrade command missing; cannot verify keep list'; return 1; }
+    # Only the mutating repair/install paths call the OS listing: sysupgrade -l uses a /tmp file.
+    list=$(sysupgrade -l 2>/dev/null) || return 1
+    for f in "$COMMAND" "$ENGINE" "$STATE/engine.sha256" "$SAVED" "$CONFIG" "$STATE/rules.txt" \
+        $MODE "$MANAGER" "$ROUTE" "$HOTPLUG" "$FIREWALL" "$XRAY_UCI" "$KEEP" "$START_LINK" "$STOP_LINK"; do
+        present "$f" || continue
+        printf '%s\n' "$list" | grep -Fxq "$f" || { note "sysupgrade -l missing $f"; return 1; }
+    done
+}
+plan() {
+    local kind missing
+    printf 'Read-only recovery plan (no package, service or firewall changes):\n'
+    preflight || return 1
+    if ! load_bundle "$SAVED"; then
+        if ! [ -s "$CONFIG" ]; then printf '  No saved configuration: restore a portable backup or supply a profile and rules to apply.\n'; return 1; fi
+        printf '  Legacy data: validate config.json, preserve exact server/routing settings; missing intent or LAN requires explicit input.\n'
+        if read_listener; then mode=$listener_mode; else return 1; fi
+    else
+        printf '  Preserve mode=%s intent=%s LAN=%s policy=%s.\n' "$mode" "$desired" "$lan_device" "$failure_policy"
+    fi
+    for kind in "$ENGINE" "$COMMAND" "$MANAGER" "$HOTPLUG" "$KEEP"; do
+        present "$kind" || printf '  Restore missing %s\n' "$kind"
+    done
+    missing=$(deps_missing)
+    for kind in $missing; do printf '  Missing dependency: %s\n' "$kind"; done
+    if [ "${desired:-unknown}" = disabled ]; then printf '  Keep native Xray, interception, routing and manager autostart disabled.\n'; else
+        printf '  Verify UCI, boot links, policy/fallback, route 90/table 190 (transparent only), managed sockets, and keep list.\n'
+    fi
+}
+diagnose() {
+    local detail=$1 state= reason= result=0 k missing release=unknown version=unavailable
+    if [ -r /etc/openwrt_release ]; then release=$(sed -n "s/^DISTRIB_RELEASE='\([A-Za-z0-9._-]*\)'$/\1/p" /etc/openwrt_release); fi
+    if command -v xray >/dev/null; then version=$(xray version 2>/dev/null | awk 'NR==1 && $1=="Xray" && $2~/^[a-zA-Z0-9_.-]+$/ {print $2}'); fi
+    if [ "$detail" = doctor ]; then printf 'OpenWrt: %s\nxray-geo: %s\nXray: %s\n' "$release" "$VERSION" "$version"; fi
+    if ! preflight; then printf 'status: configuration conflict\n'; return 2; fi
+    if ! load_bundle "$SAVED"; then
+        printf 'status: recovery required\n'
+        if present "$SAVED"; then printf 'saved.json: invalid/unsupported; restore a portable backup\n'
+        elif [ -s "$CONFIG" ]; then printf 'legacy managed candidate: config.json present; run repair --dry-run\n'
+        elif [ -e "$FIREWALL" ] || [ "$uci_kind" = managed ]; then printf 'partial installation: runtime remains but saved connection data missing; restore from backup\n'
+        else printf 'no saved configuration; run apply or restore\n'; fi
+        return 1
+    fi
+    printf 'intent: %s; mode: %s; LAN: %s; failure policy: %s\n' "$desired" "$mode" "$lan_device" "$failure_policy"
+    if [ "$detail" = doctor ] && [ -f "$CONFIG" ]; then
+        if ! read_listener || [ "$listener_mode" != "$mode" ] || [ "$listener_address" != "$address" ] || [ "$listener_port" != "$port" ]; then
+            printf 'generated configuration: inconsistent with saved settings\n'; reason=recovery
+        elif command -v xray >/dev/null && [ -s "$ASSETS/geoip.dat" ] && [ -s "$ASSETS/geosite.dat" ]; then
+            if ! XRAY_LOCATION_ASSET="$ASSETS" xray run -test -config "$CONFIG" >/dev/null 2>&1; then
+                printf 'generated configuration: Xray validation failed (details redacted)\n'; reason=recovery
+            else printf 'generated configuration: validated\n'; fi
+        fi
+    fi
+    missing=$(deps_missing)
+    for k in $missing; do printf 'dependency missing: %s\n' "$k"; done
+    for k in "$ENGINE" "$COMMAND" "$MANAGER" "$HOTPLUG" "$KEEP" "$CONFIG" "$STATE/rules.txt"; do
+        if ! present "$k"; then printf 'missing file: %s\n' "$k"; reason=recovery; fi
+    done
+    if [ "$detail" = doctor ]; then
+        printf 'UCI: %s\n' "$uci_kind"
+        if render_keep | cmp -s - "$KEEP"; then printf 'keep.d: registered (check actual archive with sysupgrade -l)\n'; else printf 'keep.d: missing or changed\n'; reason=recovery; fi
+        if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then printf 'manager: running\n'; else printf 'manager: stopped\n'; fi
+        if [ -L "$START_LINK" ] && [ -L "$STOP_LINK" ]; then printf 'manager autostart: enabled\n'; else printf 'manager autostart: disabled\n'; fi
+        if [ -f "$HOTPLUG" ] && known_hot; then printf 'hotplug: present\n'; else printf 'hotplug: missing\n'; fi
+    fi
+    if [ "$desired" = enabled ]; then
+        if [ ! -L "$START_LINK" ] || [ ! -L "$STOP_LINK" ] || [ "$uci_kind" != managed ] ||
+           [ ! -x "$MANAGER" ] || ! "$MANAGER" running >/dev/null 2>&1; then reason=recovery; fi
+        if [ "$mode" = transparent ]; then
+            if ! [ -f "$ROUTE" ]; then reason=recovery; fi
+            if command -v ip >/dev/null && apk info -e ip-full >/dev/null 2>&1 && ! verify_routes; then printf 'status: configuration conflict\n'; return 2; fi
+            if route_ready >/dev/null 2>&1; then printf 'policy routing: ready\n'; else printf 'policy routing: not ready\n'; reason=${reason:-degraded}; fi
+        fi
+        if ! generation_current; then printf 'active configuration: current generation not acknowledged by managed PID\n'; reason=${reason:-degraded}; fi
+        if healthy_listeners >/dev/null 2>&1; then printf 'managed sockets: ready (%s)\n' "$mode"; else printf 'managed sockets: not ready\n'; reason=${reason:-degraded}; fi
+        if ! guard_present >/dev/null 2>&1 || { [ "$mode" = transparent ] && ! gate_present; }; then
+            printf 'firewall: interception/guard not ready\n'; reason=${reason:-degraded}
+        else printf 'firewall: ready\n'; fi
+        state=running
+    else
+        state=disabled
+        if present "$FIREWALL" || [ -L "$START_LINK" ] || managed_xray_pid >/dev/null 2>&1 ||
+           { command -v ip >/dev/null && route_ready >/dev/null 2>&1; }; then reason=degraded; fi
+    fi
+    if [ -n "$missing" ] && [ "$desired" = enabled ]; then state='dependency missing'; result=1
+    elif [ "$reason" = recovery ]; then state='recovery required'; result=1
+    elif [ "$reason" = degraded ]; then state=degraded; result=1; fi
+    printf 'status: %s\n' "$state"; return "$result"
+}
+record_bundle() {
+    atomic_file "$1" "$SAVED" 600
+}
+commit_legacy() {
+    if [ -f "$STATE/rules.txt" ] && ! cmp -s "$work/legacy.rules" "$STATE/rules.txt"; then
+            if ! present "$STATE/rules.before-migration.txt"; then atomic_file "$STATE/rules.txt" "$STATE/rules.before-migration.txt" 600 || return 1; fi
+        fi
+        atomic_file "$work/legacy.rules" "$STATE/rules.txt" 600 && record_bundle "$work/new.bundle" || return 1
+}
+repair_cmd() {
+    local pkgmode=$1
+    preflight || return 1
+    mkdir -p "$STATE" || return 1
+    if ! present "$SAVED"; then
+        if ! legacy_bundle; then guard_orphan || :; note 'no safely recoverable state; use restore, or apply with original sources'; return 1; fi
+        note 'incomplete managed installation detected; preserving legacy configuration'
+        commit_legacy || return 1
+    else
+        load_bundle "$SAVED" || { note 'saved.json is invalid; restore a verified backup'; return 1; }
+        if [ -n "${requested_state:-}" ] && [ "$desired" != "$requested_state" ]; then
+            bundle_tool toggle "$SAVED" "$requested_state" >"$work/new.bundle" && record_bundle "$work/new.bundle" || return 1
+        fi
+    fi
+    load_bundle "$SAVED" && capture_stock || return 1
+    local outcome=0
+    reconcile "$pkgmode" || outcome=1
+    if [ "$desired" = enabled ] && [ -x "$MANAGER" ]; then start_monitor || outcome=1; fi
+    if [ "$outcome" = 0 ] && [ "$pkgmode" = install ]; then verify_keep || outcome=1; fi
+    if [ "$outcome" = 0 ]; then note 'recovery completed successfully'; fi
+    return "$outcome"
+}
+build_apply() {
+    local base= oldmode= priorport= prioraddr= oldrule= supplied=0
+    preflight || return 1
+    rules=${requested_rules:-$STATE/rules.txt}
+    if present "$SAVED"; then
+        load_bundle "$SAVED" || { note 'invalid saved configuration; use restore'; return 1; }; base=$SAVED
+    elif [ -s "$CONFIG" ]; then
+        local save_device=${requested_device:-} save_state=${requested_state:-}
+        requested_state=enabled
+        legacy_bundle || return 1
+        cp "$work/new.bundle" "$work/base"; base=$work/base
+        requested_device=$save_device; requested_state=$save_state
+    elif [ "$uci_kind" = managed ] || present "$FIREWALL" || present "$ROUTE"; then
+        if [ -z "${profile:-}" ] || [ -z "${requested_rules:-}" ] || [ "$uci_kind" != managed ] ||
+           ! { [ -f "$FIREWALL" ] && known_firewall || [ "$(route_kind)" = v14 ] || [ "$(route_kind)" = legacy ]; }; then
+            note 'orphaned runtime: cannot infer original credentials/rules; use restore or explicitly provide both verified sources'
+            return 1
+        fi
+        if [ -z "${requested_device:-}" ] && [ -f "$FIREWALL" ]; then
+            requested_device=$(sed -n 's/^ *iifname != "\([^"]*\)".*/\1/p' "$FIREWALL")
+        fi
+    fi
+    if [ -n "$base" ]; then
+        load_bundle "$base" && bundle_tool extract "$base" "$work" || return 1
+        oldmode=$mode; priorport=$port; prioraddr=$address; oldrule=$work/rules
+        if [ -f "$work/legacy" ]; then cp "$work/legacy" "$work/source-config"; fi
+    fi
+    mode=${requested_mode:-${mode:-transparent}}; failure_policy=${requested_policy:-${failure_policy:-fail-closed}}
+    lan_device=${requested_device:-${lan_device:-}}
+    if [ -z "$lan_device" ]; then lan_device=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device') || return 1; fi
+    valid_dev "$lan_device" || { note 'cannot determine a valid LAN device; set --lan-device'; return 1; }
+    desired=enabled; address=127.0.0.1; port=$PORT
+    if [ "$mode" = proxy ]; then
+        address=$(ip -4 addr show dev "$lan_device" scope global | awk '$1=="inet" {sub(/\/.*/, "", $2);print $2;exit}')
+        [ -n "$address" ] || { note 'no IPv4 address on the saved LAN device'; return 1; }
+        if [ "$oldmode" = proxy ]; then port=$priorport; else port=$SOCKS_PORT; fi
+        port=${requested_port:-$port}
+    elif [ -n "${requested_port:-}" ]; then note '--socks-port requires --mode proxy'; return 1; fi
+    rules=${requested_rules:-$STATE/rules.txt}
+    if [ -z "${requested_rules:-}" ] && { [ "$base" = "$work/base" ] || [ ! -f "$rules" ]; }; then rules=${oldrule:-$rules}; fi
+    regular "$rules" && bounded "$rules" || { note 'rules file missing, too large or not regular; use --rules FILE'; return 1; }
+    if [ -n "${profile:-}" ]; then
+        if [ "$profile" = - ]; then
+            dd bs=4096 count=257 of="$work/link" 2>/dev/null && [ "$(wc -c <"$work/link")" -le 1048576 ] ||
+                { note 'stdin profile is too large'; return 1; }
+        else bounded "$profile" && cat "$profile" >"$work/link" || { note 'profile unreadable or larger than 2 MiB'; return 1; }; fi
+    fi
+    if [ ! -f "$work/link" ] && [ ! -f "$work/legacy" ]; then note 'first apply needs --profile FILE or --profile -'; return 1; fi
+    local CONFIG=$work/source-config profile_source='selected profile'
+    generate_config || return 1
+    make_bundle
+}
+apply_cmd() {
+    build_apply || return 1
+    if [ "$action" = check ]; then
+        get_deps install && test_xray_config "$work/config.json" || { note 'Xray validation failed (diagnostic redacted)'; return 1; }
+        printf 'Xray profile and routing configuration validated. No activation.\n'
+        if apk --timeout 15 update >/dev/null; then geo_versions && xray_version || return 1; fi
+        script_update
+        return
+    fi
+    mkdir -p "$STATE" && capture_stock || return 1
+    if command -v xray >/dev/null && [ -s "$ASSETS/geoip.dat" ] && [ -s "$ASSETS/geosite.dat" ]; then
+        test_xray_config "$work/config.json" || { note 'Xray rejected candidate configuration; previous state retained'; return 1; }
+    fi
+    # Commit the whole desired generation in one rename, before changing runtime.
+    if [ -n "${requested_rules:-}" ]; then atomic_file "$requested_rules" "$STATE/rules.txt" 600 || return 1; fi
+    record_bundle "$work/new.bundle" || return 1
+    rm -f "$ROUTE_PAUSED"
+    repair_cmd install
+}
+restore_portable() {
+    local src=$1 restore_evidence=$work/import
+    bounded "$src" && bundle_tool normalize "$src" >"$work/import" && load_bundle "$work/import" ||
+        { note 'not a supported xray-geo JSON backup (size, version, fields or content invalid)'; return 1; }
+    preflight || return 1
+    if [ -e "$CONFIG" ] && [ ! -f "$SAVED" ] && [ "$uci_kind" != managed ]; then
+        note 'existing config.json without ownership: move it aside after review'; return 1
+    fi
+    bundle_tool extract "$work/import" "$work" || return 1
+    if [ -f "$work/link" ]; then
+        rules=$work/rules; profile_source='backup'; generate_config || { note 'invalid archived profile or rules'; return 1; }
+    else cp "$work/legacy" "$work/config.json" || return 1; fi
+    if command -v xray >/dev/null && [ -s "$ASSETS/geoip.dat" ] && [ -s "$ASSETS/geosite.dat" ]; then
+        test_xray_config "$work/config.json" || { note 'archived Xray configuration failed validation'; return 1; }
+    fi
+    mkdir -p "$STATE" && capture_stock || return 1
+    if [ -f "$SAVED" ]; then atomic_file "$SAVED" "$STATE/before-restore.json" 600 || return 1; fi
+    atomic_file "$work/rules" "$STATE/rules.txt" 600 && record_bundle "$work/import" && repair_cmd install
+}
+
+
+transaction_paths() {
+    printf '%s\n' "$ENGINE" "$STATE/engine.sha256" "$COMMAND" "$SAVED" "$CONFIG" "$STATE/rules.txt" \
+        "$MODE" "$XRAY_UCI" "$UCI_BACKUP" "$BOOT_BACKUP" "$FIREWALL" "$ROUTE" "$HOTPLUG" "$MANAGER" "$KEEP" \
+        "$START_LINK" "$STOP_LINK" "$RC/S99xray" "$RC/S18xray-geo-route" "$RC/K91xray-geo-route" \
+        "$RC/S99xray-geo-route" "$RC/K89xray-geo-route" "$STATE/rules.before-migration.txt"
+}
+begin_update() {
+    local src=$1 dest f n=0
+    [ ! -e "$STATE/.update" ] || return 1
+    dest=$(mktemp -d "$STATE/.update.XXXXXX") || return 1
+    transaction_paths >"$work/paths"
+    while IFS= read -r f; do
+        n=$((n+1))
+        if [ -L "$f" ]; then readlink "$f" >"$dest/$n.link" || return 1
+        elif regular "$f"; then cp -p "$f" "$dest/$n.file" || return 1
+        elif present "$f"; then return 1; fi
+    done <"$work/paths"
+    if managed_xray_pid >/dev/null 2>&1; then : >"$dest/was-running"; fi
+    digest <"$src" >"$dest/candidate.sha256" && printf 'xray-geo-update-v2\n' >"$dest/format" &&
+        mv "$dest" "$STATE/.update" || return 1
+}
+rollback_update() {
+    local tx=$STATE/.update f n=0 link mode=transparent desired=disabled lan_device=lo eager=0
+    [ -d "$tx" ] && [ ! -L "$tx" ] && regular "$tx/format" && [ "$(cat "$tx/format")" = xray-geo-update-v2 ] || return 1
+    path_checks || return 1
+    [ "$(classify_uci)" != foreign ] || { badpath "$XRAY_UCI" 'changed during update; automatic rollback refused'; return 1; }
+    note 'rolling back interrupted/failed manager update'
+    if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then "$MANAGER" stop || return 1; fi
+    if managed_xray_pid >/dev/null 2>&1; then stop_xray_process || return 1; fi
+    if [ -f "$FIREWALL" ] && known_firewall && [ -x /usr/sbin/nft ]; then live_checks && route_close_gate || return 1; fi
+    if [ -s "$SAVED" ] && load_bundle "$SAVED" && [ "$mode" = transparent ] &&
+       command -v ip >/dev/null && apk info -e ip-full >/dev/null 2>&1; then route_remove_owned || return 1; fi
+    transaction_paths >"$work/paths"
+    while IFS= read -r f; do
+        n=$((n+1))
+        if regular "$tx/$n.link"; then
+            link=$(cat "$tx/$n.link")
+            case "$f:$link" in
+                "$COMMAND:$ENGINE"|"$RC/"*":../init.d/xray"|"$RC/"*":../init.d/xray-geo"|"$RC/"*":../init.d/xray-geo-route") ;;
+                *) return 1;;
+            esac
+            safe_link "$f" "$link" || return 1
+        elif regular "$tx/$n.file"; then
+            if [ -L "$f" ]; then rm "$f" || return 1; fi
+            atomic_file "$tx/$n.file" "$f" "$(stat -c %a "$tx/$n.file")" || return 1
+        else rm -f "$f" || return 1; fi
+    done <"$work/paths"
+    # A v1.0–1.4.0 include embeds live TPROXY. Never reload it while the
+    # process is stopped or policy routing is incomplete, including on rollback.
+    if [ -f "$FIREWALL" ] && known_firewall && grep -Fq 'tproxy ip to 127.0.0.1:12347' "$FIREWALL"; then
+        lan_device=$(sed -n 's/^ *iifname != "\([^"]*\)".*/\1/p' "$FIREWALL")
+        valid_dev "$lan_device" || return 1
+        eager=1; mode=transparent; failure_policy=fail-closed
+        cp "$FIREWALL" "$work/eager.nft" && render_firewall >"$work/rollback.guard" &&
+            atomic_file "$work/rollback.guard" "$FIREWALL" 644 || return 1
+    fi
+    if command -v fw4 >/dev/null; then fw4 check >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || return 1; fi
+    if [ -f "$tx/was-running" ] && [ "$(classify_uci)" = managed ] && [ -x "$XRAY_INIT" ]; then
+        if [ "$(route_kind)" = legacy ]; then "$ROUTE" start || return 1; fi
+        "$XRAY_INIT" start && wait_for_xray || return 1
+    fi
+    if [ "$eager" = 1 ]; then
+        if [ -f "$tx/was-running" ] && route_rule_matches "$(route_rules)" legacy &&
+           route_entry_matches "$(route_routes)" legacy && wait_for_xray; then
+            atomic_file "$work/eager.nft" "$FIREWALL" 644 && fw4 check >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || return 1
+        else note 'previous legacy routing/listeners unavailable; fail-closed guard retained instead of restoring unsafe static TPROXY'; fi
+    fi
+    if [ -L "$START_LINK" ] && [ -x "$MANAGER" ]; then "$MANAGER" start || return 1
+    elif [ "$(route_kind)" = v14 ] && [ -L "$RC/S99xray-geo-route" ]; then "$ROUTE" boot || return 1; fi
+    rm -rf "$tx"
+}
+install_local() {
+    local src installed relation engine_source outcome=0 legacy_pending=0
+    src=$(readlink -f "$0") && regular "$src" && sh -n "$src" || return 1
+    preflight || return 1
+    installed=
+    if [ -f "$COMMAND" ]; then installed=$(read_script_version "$COMMAND") || return 1; fi
+    if [ -n "$installed" ]; then
+        relation=$(compare_script_versions "$installed" "$VERSION")
+        [ "$relation" != '>' ] || { note 'refusing automatic manager downgrade'; return 1; }
+    fi
+    mkdir -p "$STATE" || return 1
+    desired=disabled; engine_source=$src
+    if [ -s "$SAVED" ]; then load_bundle "$SAVED" || { note 'invalid saved configuration'; return 1; }
+    elif [ -s "$CONFIG" ]; then
+        legacy_bundle || { note 'original files unchanged; supply --state and/or --lan-device if their legacy values cannot be established'; return 1; }
+        legacy_pending=1
+    fi
+    begin_update "$src" || return 1
+    if [ "$legacy_pending" = 1 ] && ! commit_legacy; then outcome=1
+    elif ! ensure_scaffold "$src"; then outcome=1
+    elif [ -s "$SAVED" ] || [ -s "$CONFIG" ]; then
+        repair_cmd install || outcome=1
+    else
+        if [ ! -f "$STATE/rules.txt" ]; then : >"$work/empty"; atomic_file "$work/empty" "$STATE/rules.txt" 600 || outcome=1; fi
+        guard_orphan && verify_keep || outcome=1
+    fi
+    if [ "$outcome" = 0 ]; then rm -rf "$STATE/.update"; printf 'Installed xray-geo %s. Run xray-geo doctor.\n' "$VERSION"; return 0; fi
+    rollback_update || { note 'update rollback incomplete; untouched journal retained; run doctor'; return 1; }
+    note 'new manager did not pass verification; previous installation restored'; return 1
+}
+update_engine() {
+    local candidate=$1 version=$2
+    [ "$(head -n 1 "$candidate")" = '#!/bin/sh' ] && sh -n "$candidate" &&
+        [ "$(sh "$candidate" --version)" = "xray-geo $version" ] || fail 'candidate failed syntax/version verification'
+    # The candidate owns the single kernel lock for its whole migration and rollback.
+    sh "$candidate" install
+}
+uninstall_v2() {
+    local kind proof=0
+    preflight || return 1
+    if present "$SAVED"; then load_bundle "$SAVED" || { note 'invalid saved configuration, refusing destructive cleanup'; return 1; }; proof=1
+    elif [ -s "$CONFIG" ]; then requested_state=disabled; legacy_bundle || return 1; record_bundle "$work/new.bundle" || return 1; proof=1
+    else
+        kind=$(route_kind)
+        if [ "$uci_kind" = managed ] && { [ -f "$FIREWALL" ] || [ "$kind" = v14 ] || [ "$kind" = legacy ]; }; then
+            proof=1
+            if [ -f "$ROUTE" ]; then lan_device=$(route_device); else lan_device=$(sed -n 's/^ *iifname != "\([^"]*\)".*/\1/p' "$FIREWALL"); fi
+            valid_dev "$lan_device" || return 1
+        elif [ -f "$FIREWALL" ] || [ "$kind" != absent ] || [ "$uci_kind" = managed ]; then
+            note 'orphaned runtime cannot be attributed; refusing to remove it'; return 1
+        fi
+    fi
+    if [ -f "$SAVED" ]; then bundle_tool toggle "$SAVED" disabled >"$work/disabled" && record_bundle "$work/disabled" || return 1; fi
+    desired=disabled; mode=${mode:-transparent}; lan_device=${lan_device:-lo}
+    if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then "$MANAGER" stop || return 1; fi
+    if [ "$proof" = 1 ]; then
+        deactivate_v2 || return 1
+        if [ "$(classify_uci)" = managed ]; then
+            if [ -f "$UCI_BACKUP" ]; then atomic_file "$UCI_BACKUP" "$XRAY_UCI" 600 || return 1
+            else
+                # Prior values unknown on early 1.x: leave a disabled package configuration.
+                if regular "/rom$XRAY_UCI"; then atomic_file "/rom$XRAY_UCI" "$XRAY_UCI" 600 || return 1
+                else
+                    printf "config xray 'enabled'\n\toption enabled '0'\n\nconfig xray 'config'\n\toption confdir '%s'\n\tlist conffiles '%s/config.json'\n\toption datadir '%s'\n\toption dialer ''\n\toption format 'json'\n" "$DEFAULT_UCI" "$DEFAULT_UCI" "$ASSETS" >"$work/stock"
+                    atomic_file "$work/stock" "$XRAY_UCI" 600 || return 1
+                fi
+            fi
+            if [ -f "$BOOT_BACKUP" ] && [ "$(cat "$BOOT_BACKUP")" = enabled ] && [ -x "$XRAY_INIT" ]; then "$XRAY_INIT" enable || return 1; fi
+        fi
+    fi
+    rc_links && rm -f "$RUN/active.generation" "$KEEP" "$MANAGER" "$HOTPLUG" "$ROUTE" "$ROUTE_PAUSED" "$COMMAND" "$ENGINE" \
+        "$STATE/engine.sha256" "$UCI_BACKUP" "$BOOT_BACKUP" "$PACKAGES" || return 1
+    if [ "${purge:-0}" = 1 ]; then rm -f "$SAVED" "$CONFIG" "$MODE" "$STATE/rules.txt" "$STATE/before-restore.json" "$STATE/rules.before-migration.txt"; rmdir "$STATE" 2>/dev/null || :; fi
+    printf 'Manager removed; system packages kept. User configuration: %s.\n' "$(if [ "${purge:-0}" = 1 ]; then echo purged; else echo retained; fi)"
+}
+usage() {
+    cat <<'HELP'
+xray-geo  |  OpenWrt / IPv4 LAN
+  apply [--profile FILE|-] [--rules FILE] [--mode transparent|proxy]
+        [--lan-device DEVICE] [--socks-port PORT] [--failure-policy fail-closed|fail-open]
+  check [same options]         validate; may install missing packages
+  status | doctor              read-only state / detailed diagnostics, no secrets
+  repair [--dry-run] [--state enabled|disabled] [--lan-device DEVICE]
+                               repair own state; no implicit enable (migrate is an alias)
+  backup FILE | restore FILE   private portable JSON archive (contains credentials)
+  disable                      keep user data and stop automatic activation
+  uninstall [--purge]          retain profiles by default; never remove system packages
+  update                       update manager from main with validation and rollback
+  install [--state enabled|disabled] [--lan-device DEVICE]   install this local script
+  geo-version | geo-update     inspect or explicitly upgrade APK geodata
+  xray-update                  explicitly upgrade the APK-managed core
+  show-config                  print full active JSON INCLUDING credentials
+  --version | --help
+First apply needs a VLESS XHTTP profile; one link per line. Rules default to
+/etc/xray-geo/rules.txt. Default transparent failure policy: fail-closed.
+HELP
+}
+[ "$#" -gt 0 ] || { usage; exit 1; }
+action=$1; shift
+case "$action" in
+    --version) [ "$#" = 0 ] || fail 'unexpected argument'; printf 'xray-geo %s\n' "$VERSION"; exit;;
+    -h|--help) usage; exit;;
+    migrate) action=repair;;
+    apply|check|install|repair|backup|restore|disable|uninstall|update|geo-version|geo-update|xray-update|show-config|status|doctor|supervise|tick|hotplug|route-event|route-start|route-stop|route-watch) ;;
+    *) usage; exit 1;;
+esac
+requested_state= requested_device= requested_mode= requested_policy= requested_port= requested_rules= profile=
+dry=0; purge=0; archive=; desired=; mode=; lan_device=; failure_policy=fail-closed; address=; port=
+if [ "$action" = backup ] || [ "$action" = restore ]; then [ "$#" = 1 ] || fail 'specify one archive filename'; archive=$1; shift; fi
+while [ "$#" -gt 0 ]; do
+    case "$action:$1" in
+        repair:--dry-run) dry=1; shift; continue;;
+        uninstall:--purge) purge=1; shift; continue;;
+        route-event:hotplug) shift; continue;;
+    esac
+    [ "$#" -ge 2 ] || fail 'missing option value'
+    case "$action:$1" in
+        apply:--profile|check:--profile) profile=$2;;
+        apply:--rules|check:--rules) requested_rules=$2;;
+        apply:--mode|check:--mode) case "$2" in proxy|transparent) requested_mode=$2;; *) fail 'invalid mode';; esac;;
+        apply:--failure-policy|check:--failure-policy) case "$2" in fail-open|fail-closed) requested_policy=$2;; *) fail 'invalid failure policy';; esac;;
+        apply:--socks-port|check:--socks-port) case "$2" in ''|*[!0-9]*) fail 'invalid port';; esac
+            [ "${#2}" -le 5 ] && [ "$2" -ge 1 ] && [ "$2" -le 65535 ] || fail 'invalid port'; requested_port=$2;;
+        apply:--lan-device|check:--lan-device|install:--lan-device|repair:--lan-device|uninstall:--lan-device|disable:--lan-device)
+            valid_dev "$2" || fail 'invalid device'; requested_device=$2;;
+        install:--state|repair:--state) case "$2" in enabled|disabled) requested_state=$2;; *) fail 'expected enabled or disabled';; esac;;
+        *) fail 'unexpected option (see --help)';;
+    esac
+    shift 2
+done
+[ "$(id -u)" = 0 ] || fail 'run as root'
+if [ "$action" = backup ] && [ -f "$SAVED" ]; then
+    core_missing=
+    if ! command -v ucode >/dev/null || ! ucode -S -e 'import { readfile } from "fs";' >/dev/null 2>&1; then core_missing='ucode/ucode-mod-fs'; fi
+else core_missing=$(base_missing); fi
+if [ -n "$core_missing" ]; then
+    for pkg in $core_missing; do printf 'dependency missing: %s\n' "$pkg" >&2; done
+    case "$action" in
+        repair) [ "$dry" = 0 ] || { printf 'Read-only plan: run repair to restore the missing base tools.\n'; exit 1; };;
+        install|apply|restore|check) ;;
+        supervise|route-watch) ;; # Keep the no-network monitor alive; tick reports the missing base tools.
+        *) printf 'status: dependency missing; run xray-geo repair\n'; exit 1;;
+    esac
 fi
+case "$action" in
+    doctor|status) diagnose "$action"; exit;;
+    repair) if [ "$dry" = 1 ]; then plan; exit; fi;;
+    show-config)
+        managed_xray_pid >/dev/null && regular "$CONFIG" || fail 'managed Xray is not running'
+        ucode -S -e 'import { readfile } from "fs"; printf("%.2J\n",json(readfile(ARGV[0])));' "$CONFIG"; exit;;
+    supervise|route-watch)
+        previous=initial
+        while :; do
+            if message=$("$ENGINE" tick 2>&1); then message=ready; fi
+            if [ "$message" != "$previous" ]; then
+                case "$message" in ready) log 'runtime ready';; *) log 'runtime degraded; run xray-geo doctor';; esac
+                previous=$message
+            fi
+            sleep 5
+        done;;
+esac
+work=$(mktemp -d /tmp/xray-geo.XXXXXX) || fail 'cannot create private working directory'
+compat_guard=0
+cleanup() {
+    if [ "$compat_guard" = 1 ]; then rm -f /var/lock/xray-geo.lock/.v2-owner; rmdir /var/lock/xray-geo.lock 2>/dev/null || :; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+if [ "$action" = update ]; then script_update; exit; fi
+command -v flock >/dev/null || fail 'BusyBox flock (or package flock) required for safe recovery'
+mkdir -p /var/lock
+# Kernel releases this advisory lock even on SIGKILL. Never unlink the inode.
+exec 9>/var/lock/xray-geo-v2.lock
+if ! flock -n 9; then
+    case "$action" in tick|hotplug|route-event) exit 0;; esac
+    fail 'another xray-geo invocation is active; retry shortly'
+fi
+if [ -d /var/lock/xray-geo.lock ]; then
+    if [ -f /var/lock/xray-geo.lock/.v2-owner ] && [ "$(cat /var/lock/xray-geo.lock/.v2-owner)" = xray-geo-v2-bridge ]; then
+        rm /var/lock/xray-geo.lock/.v2-owner && rmdir /var/lock/xray-geo.lock || fail 'stale migration lock has unexpected contents'
+    else fail 'legacy mkdir lock exists: confirm no pre-1.5 command is running before removing the empty /var/lock/xray-geo.lock'; fi
+fi
+if [ -n "$core_missing" ]; then bootstrap_base "$core_missing" || fail 'could not restore required OpenWrt tools; no activation'; fi
+case "$(route_kind)" in
+    v14|legacy)
+        mkdir /var/lock/xray-geo.lock 2>/dev/null || fail 'legacy routing command active; retry shortly'
+        compat_guard=1; printf 'xray-geo-v2-bridge\n' >/var/lock/xray-geo.lock/.v2-owner;;
+esac
+if [ -d "$STATE/.update" ]; then
+    rollback_update || fail 'unfinished update could not be rolled back safely'
+    case "$action" in tick|hotplug|route-event) exit 0;; esac
+fi
+case "$action" in
+    install) install_local;;
+    check|apply) apply_cmd;;
+    backup) portable_backup "$archive";;
+    restore) restore_portable "$archive";;
+    repair) note 'checking saved installation'; repair_cmd install;;
+    disable)
+        requested_state=disabled; repair_cmd check || fail 'disable incomplete; run doctor'
+        if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then "$MANAGER" stop; fi
+        printf 'Managed Xray disabled; profiles retained.\n';;
+    uninstall) uninstall_v2;;
+    geo-version) apk --timeout 15 update >/dev/null && geo_versions;;
+    xray-update|geo-update)
+        preflight || exit 1
+        if [ -f "$SAVED" ]; then load_bundle "$SAVED" || exit 1; fi
+        if [ "$mode" = transparent ] && [ "$desired" = enabled ]; then route_close_gate || exit 1; fi
+        if [ "$action" = xray-update ]; then xray_update; else geo_update; fi
+        if [ -f "$SAVED" ]; then repair_cmd check; fi;;
+    route-stop)
+        load_bundle "$SAVED" && [ "$desired:$mode" = enabled:transparent ] && preflight || exit 1
+        : >"$ROUTE_PAUSED"; route_close_gate && route_remove_owned;;
+    route-start)
+        load_bundle "$SAVED" && [ "$desired:$mode" = enabled:transparent ] && preflight || exit 1
+        rm -f "$ROUTE_PAUSED"; reconcile check;;
+    tick|hotplug|route-event)
+        [ -f "$SAVED" ] || exit 0
+        load_bundle "$SAVED" || fail 'invalid or unsupported saved configuration'
+        if [ "$desired" = disabled ]; then
+            if [ "$action" = hotplug ] || disabled_runtime_dirty; then
+                reconcile check || exit 1
+                # Stop the old monitor only after owned sockets, routes, guard and
+                # rc.d links have been removed; a SIGKILL never leaves a stale lock.
+                if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then "$MANAGER" stop || exit 1; fi
+            fi
+            exit 0
+        fi
+        # The fast path never mutates network state. Every repair below independently
+        # rechecks ownership, policy and PID-owned sockets while holding the same lock.
+        if [ -x "$COMMAND" ] && [ -x "$MANAGER" ] && [ -f "$HOTPLUG" ] && [ -f "$KEEP" ] &&
+           [ -L "$START_LINK" ] && [ -L "$STOP_LINK" ] && [ -f "$FIREWALL" ] &&
+           [ "$(classify_uci)" = managed ] && guard_present && healthy_listeners && generation_current &&
+           { [ "$mode" = proxy ] || { [ -f "$ROUTE" ] && route_ready && gate_present; }; }; then
+            [ "$action" != hotplug ] || start_monitor; exit 0
+        fi
+        result=0
+        reconcile check || result=1
+        if [ "$action" = hotplug ]; then start_monitor || result=1; fi
+        exit "$result";;
+esac
