@@ -16,7 +16,7 @@ FIREWALL=/etc/nftables.d/95-xray-geo.nft
 ROUTE=/etc/init.d/xray-geo-route
 HOTPLUG=/etc/hotplug.d/iface/99-xray-geo
 ROUTE_PAUSED=/var/run/xray-geo-route.paused
-TPROXY_CHAIN=xray_geo_tproxy
+TPROXY_CHAIN=xray_geo_safe_tproxy
 XRAY_INIT=/etc/init.d/xray
 XRAY_UCI=/etc/config/xray
 PORT=12347
@@ -467,13 +467,10 @@ for(let obj in t) {
 exit(count==1 && hook==1 ? 0 : 1);' "$1" "$2" 2>/dev/null
 }
 socks_guard_loaded() {
-    local rule
-    guard_hook_current xray_geo_socks_input prerouting || return 1
-    rule=$(sed -n 's/^ *\(iifname != .* tcp dport [0-9][0-9]*\) counter drop.*$/\1/p' "$FIREWALL") || return 1
-    [ -n "$rule" ] || return 1
-    /usr/sbin/nft -n list chain inet fw4 xray_geo_socks_input | awk -v rule="$rule" '
-        index($0, rule " counter ") && ($NF == "drop" || $(NF-2) == "drop") { found = 1 }
-        END { exit !found }'
+    local args
+    args=$(awk '$1=="iifname" && $2=="!=" && $4=="ip" && $5=="daddr" && $7=="tcp" && $8=="dport" {gsub(/"/,"",$3);print $3,$6,$9}' "$FIREWALL") || return 1
+    set -- $args
+    [ "$#" = 3 ] && live_checks ready proxy "$1" "$2" "$3" fail-closed
 }
 
 tproxy_state() {
@@ -481,6 +478,8 @@ tproxy_state() {
     table=$(/usr/sbin/nft -j list table inet fw4) || return 1
     # fw4 can leave the prerouting chain in place after flushing its rules.
     if printf '%s\n' "$table" | jsonfilter \
+        -e '@.nftables[@.rule.chain="xray_geo_safe_tproxy"].rule.expr[*].tproxy' >/dev/null ||
+       printf '%s\n' "$table" | jsonfilter \
         -e '@.nftables[@.rule.chain="xray_geo_tproxy"].rule.expr[*].tproxy' >/dev/null ||
        printf '%s\n' "$table" | jsonfilter \
         -e '@.nftables[@.rule.chain="xray_geo_prerouting"].rule.expr[*].tproxy' >/dev/null; then
@@ -756,10 +755,14 @@ valid_dev() {
 }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
+file_mode() {
+    # Stock OpenWrt does not necessarily ship the stat applet.
+    ucode -S -e 'import { stat } from "fs"; let s=stat(ARGV[0]); if(!s || s.type!="file") exit(1); print(sprintf("%o\n",s.mode));' "$1" 2>/dev/null
+}
 atomic_file() (
     src=$1 dest=$2 perm=$3
     if present "$dest"; then regular "$dest" || return 1; fi
-    if cmp -s "$src" "$dest" && [ "$(stat -c %a "$dest")" = "$perm" ]; then return 0; fi
+    if cmp -s "$src" "$dest" && [ "$(file_mode "$dest")" = "$perm" ]; then return 0; fi
     stage=$(mktemp "${dest%/*}/.xray-geo.XXXXXX") || return 1
     trap 'rm -f "$stage"' EXIT
     cat "$src" >"$stage" && chmod "$perm" "$stage" && mv -f "$stage" "$dest"
@@ -976,8 +979,10 @@ known_firewall() (
     for mode in transparent proxy; do
         for failure_policy in fail-open fail-closed; do
             [ "$sum" != "$(render_firewall | norm_fw | digest)" ] || return 0
-            # Recognize the original marked template for migration only.
-            [ "$sum" != "$(render_firewall | sed -e 's/hook postrouting priority filter - 1/hook forward priority filter - 1/' -e 's/hook prerouting priority filter - 1/hook input priority filter - 1/' | norm_fw | digest)" ] || return 0
+            # Exact previous templates (both prior v2 hook variants), for
+            # migration and rollback only. Never redeclare an existing hook.
+            [ "$sum" != "$(render_firewall | sed 's/xray_geo_safe_/xray_geo_/g' | norm_fw | digest)" ] || return 0
+            [ "$sum" != "$(render_firewall | sed -e 's/xray_geo_safe_/xray_geo_/g' -e 's/hook postrouting priority filter - 1/hook forward priority filter - 1/' -e 's/hook prerouting priority filter - 1/hook input priority filter - 1/' | norm_fw | digest)" ] || return 0
         done
     done
     return 1
@@ -1008,7 +1013,7 @@ known_cli() {
     if [ -f "$0" ] && cmp -s "$0" "$1"; then return 0; fi
     local sum
     sum=$(digest <"$1")
-    case "$sum" in 049ee8f4d0260e34615064bb674fef0106d1fbe1af28cc9029b3ce6dc2e99215|079086129b2841d5b31a5945760bcee41736f2bf6fbc0bad73192401af065de2|0ba80fcb664d0260d721cc67bd95867c2da74ab4eb7d2d05d0b59a12c6589d71|0efce13eb2b5e930406053c514dd9eeb048924249d433fea99e73aa48026622f|2b110d7bbf0ba9cb045ccecd7c62f8d32ca36385f619c345f2ca1f851631cb97|2d0edf06e52435bfe21b86d43192e220df55499a38f9a813bc763be19a0b6e57|5b92077c2a6869995267d66e3739f95e5a76734987730f49ab96416d06344cd0|5c26dae6017e1bf9f88429f7734216a52223453376257c0ec2f003243a6c03df|6ef7effa46b744d44ab71a3a77cb53adc613a4dc48dea139d4d3fc4914c91f57|b1c92dd5609e7c17d293be63e4e539f34658e8171dbdd75f818a607522827604|b82a5817a50c3aba459ec6b8406b965ae9c8f97056b4af3afc16c2dc2a72e30d|c5c6d0ca48f2006f76c8219cac371fc82f8c10a2f9a08e46270d25c3fa81a78f|d624e9d1e2e33edc25d4a0cc215406d6d02363d2b264a361ff69a6e125e36c34|ddc1c55935fda4f6c4ffb6a9b4e5a3d6ec7de59349045e1978c6f2581c39f38f|df2811ef064dd985f6574d69000346429509e5e27ee166c20737dad0c9a75d43|e6dd9f8eae0f344d9acbe461ba745c917a838cbd318abb7af7de00d7950a2a20|79ddaa7e4b30d3fcb8207f9a87a4693f314d5a139fa5db643891bea9142fed0f) return 0;; esac
+    case "$sum" in 049ee8f4d0260e34615064bb674fef0106d1fbe1af28cc9029b3ce6dc2e99215|079086129b2841d5b31a5945760bcee41736f2bf6fbc0bad73192401af065de2|0ba80fcb664d0260d721cc67bd95867c2da74ab4eb7d2d05d0b59a12c6589d71|0efce13eb2b5e930406053c514dd9eeb048924249d433fea99e73aa48026622f|2b110d7bbf0ba9cb045ccecd7c62f8d32ca36385f619c345f2ca1f851631cb97|2d0edf06e52435bfe21b86d43192e220df55499a38f9a813bc763be19a0b6e57|5b92077c2a6869995267d66e3739f95e5a76734987730f49ab96416d06344cd0|5c26dae6017e1bf9f88429f7734216a52223453376257c0ec2f003243a6c03df|6ef7effa46b744d44ab71a3a77cb53adc613a4dc48dea139d4d3fc4914c91f57|b1c92dd5609e7c17d293be63e4e539f34658e8171dbdd75f818a607522827604|b82a5817a50c3aba459ec6b8406b965ae9c8f97056b4af3afc16c2dc2a72e30d|c5c6d0ca48f2006f76c8219cac371fc82f8c10a2f9a08e46270d25c3fa81a78f|d624e9d1e2e33edc25d4a0cc215406d6d02363d2b264a361ff69a6e125e36c34|ddc1c55935fda4f6c4ffb6a9b4e5a3d6ec7de59349045e1978c6f2581c39f38f|df2811ef064dd985f6574d69000346429509e5e27ee166c20737dad0c9a75d43|e6dd9f8eae0f344d9acbe461ba745c917a838cbd318abb7af7de00d7950a2a20|79ddaa7e4b30d3fcb8207f9a87a4693f314d5a139fa5db643891bea9142fed0f|fe54529cf13cca06c3c70fbd5f633cd87de13e0d950434a96542807794d658c6) return 0;; esac
     if regular "$STATE/.update/candidate.sha256" && [ "$sum" = "$(cat "$STATE/.update/candidate.sha256")" ]; then return 0; fi
     regular "$STATE/engine.sha256" && [ "$sum" = "$(cat "$STATE/engine.sha256")" ]
 }
@@ -1036,21 +1041,40 @@ path_checks() {
     done
 }
 # Inspect only our namespace. Never print table JSON (other apps' rules can contain private addresses).
+legacy_fw_evidence() {
+    local f=$1
+    regular "$f" && (FIREWALL=$f; known_firewall) &&
+       grep -Eq '^chain xray_geo_(tproxy|prerouting|forward_guard|socks_input) \{$' "$f" &&
+       { [ "$(classify_uci)" = managed ] ||
+         (load_bundle "$SAVED" 2>/dev/null && grep -Fq "iifname != \"$lan_device\"" "$f") ||
+         { [ -n "${restore_evidence:-}" ] && (load_bundle "$restore_evidence" && grep -Fq "iifname != \"$lan_device\"" "$f"); }; }
+}
 live_checks() {
-    local table legacy=0
-    [ -x /usr/sbin/nft ] || return 0
+    local table legacy=0 rc
+    if [ ! -x /usr/sbin/nft ]; then
+        case "${1:-check}" in check|oldgate|oldstatic) return 0;; *) return 1;; esac
+    fi
     table=$(/usr/sbin/nft -j list table inet fw4 2>/dev/null) || {
         table=$(/usr/sbin/nft list tables 2>/dev/null) || return 1
-        ! printf '%s\n' "$table" | grep -Fxq 'table inet fw4'; return
+        ! printf '%s\n' "$table" | grep -Fxq 'table inet fw4' || return 1
+        case "${1:-check}" in check|oldgate|oldstatic|inactive) return 0;; *) return 1;; esac
     }
-    if [ -f "$FIREWALL" ] && known_firewall && ! grep -Fxq '# Managed by xray-geo v2.' "$FIREWALL" &&
-       { [ "$(classify_uci)" = managed ] || (load_bundle "$SAVED" 2>/dev/null && grep -Fq "iifname != \"$lan_device\"" "$FIREWALL") ||
-         { [ -n "${restore_evidence:-}" ] && (load_bundle "$restore_evidence" && grep -Fq "iifname != \"$lan_device\"" "$FIREWALL"); }; }; then legacy=1; fi
+    # A failed previous migration may have committed the new disk include
+    # while the old live rules remain. The validated private journal retains
+    # the exact old include (transaction_paths entry 11).
+    if legacy_fw_evidence "$FIREWALL" || legacy_fw_evidence "$RUN/legacy-firewall.nft" ||
+       { [ -d "$STATE/.update" ] && [ ! -L "$STATE/.update" ] &&
+         regular "$STATE/.update/format" && [ "$(cat "$STATE/.update/format")" = xray-geo-update-v2 ] &&
+         regular "$STATE/.update/candidate.sha256" &&
+         grep -Eq '^[0-9a-f]{64}$' "$STATE/.update/candidate.sha256" &&
+         legacy_fw_evidence "$STATE/.update/11.file"; }; then legacy=1; fi
     printf '%s\n' "$table" | ucode -S -e '
 import { readfile } from "fs";
 let table=json(readfile("/dev/stdin")).nftables, old=ARGV[0]=="1", kinds={}, body={};
-let names=["xray_geo_tproxy","xray_geo_prerouting","xray_geo_forward_guard","xray_geo_socks_input"];
-let chains={}, injected={}, guardrows={};
+let oldNames=["xray_geo_tproxy","xray_geo_prerouting","xray_geo_forward_guard","xray_geo_socks_input"];
+let active=["xray_geo_safe_tproxy","xray_geo_safe_prerouting","xray_geo_safe_forward_guard","xray_geo_safe_socks_input"];
+let names=[...oldNames,...active];
+let chains={}, injected={}, guardrows={}, allrows={}, operation=ARGV[1]||"check";
 function same(a,b) {
  if(type(a)!=type(b)) return false;
  if(type(a)=="object") {
@@ -1087,14 +1111,17 @@ function netbirdAccept(r,c) {
     counter(e[2]) && same(e[3],{accept:null})) return "oif";
  return "";
 }
+function nfProtoMatches(e,key,op,value,number) {
+ return same(e,comparison(meta(key),op,value)) || same(e,comparison(meta(key),op,number));
+}
 function ownGuard(r,c) {
  if(!r || !c || type(r.expr)!="array" || length(r.expr)!=5) return false;
  let e=r.expr, d=e[0].match ? e[0].match.right : null;
  if(type(d)!="string" || !match(d,/^[A-Za-z0-9_.-]{1,15}$/)) return false;
  if(!counter(e[3]) || !same(e[4],{drop:null})) return false;
- if(c.name=="xray_geo_forward_guard")
+ if(c.name=="xray_geo_forward_guard" || c.name=="xray_geo_safe_forward_guard")
      return same(e[0],comparison(meta("iifname"),"==",d)) &&
-       same(e[1],comparison(meta("nfproto"),"==","ipv4")) &&
+       nfProtoMatches(e[1],"nfproto","==","ipv4",2) &&
        same(e[2],comparison({"&":[meta("mark"),1073741824]},"==",1073741824));
  let addr=e[1].match ? e[1].match.right : null, port=e[2].match ? e[2].match.right : null;
  return type(addr)=="string" && type(port)=="int" && port>0 && port<=65535 &&
@@ -1102,55 +1129,165 @@ function ownGuard(r,c) {
    same(e[1],comparison({payload:{protocol:"ip",field:"daddr"}},"==",addr)) &&
    same(e[2],comparison({payload:{protocol:"tcp",field:"dport"}},"==",port));
 }
-for(let item in table) {
- let c=item.chain;
+function l4pair(e) {
+ return same(e,comparison(meta("l4proto"),"==",{set:["tcp","udp"]})) ||
+   same(e,comparison(meta("l4proto"),"==",{set:["udp","tcp"]})) ||
+   same(e,comparison(meta("l4proto"),"==",{set:[6,17]})) ||
+   same(e,comparison(meta("l4proto"),"==",{set:[17,6]}));
+}
+function prefixset(e) {
+ let r=e.match, prefixes=[["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],
+   ["169.254.0.0",16],["172.16.0.0",12],["192.168.0.0",16],["224.0.0.0",3]];
+ if(!r || r.op!="==" || !same(r.left,{payload:{protocol:"ip",field:"daddr"}}) ||
+    !r.right || type(r.right.set)!="array" || length(r.right.set)!=length(prefixes)) return false;
+ for(let p in prefixes) {
+   let count=0;
+   for(let x in r.right.set) if(same(x,{prefix:{addr:p[0],len:p[1]}})) count++;
+   if(count!=1) return false;
+ }
+ return true;
+}
+function readyChain(n,h,p) {
+ let c=chains[n];
+ return c && c.comment=="xray-geo:v2" && c.type=="filter" && c.hook==h && c.prio==p && c.policy=="accept";
+}
+function readyRule(r) { return r && r.comment=="xray-geo:v2" && type(r.expr)=="array"; }
+function reference(v,n) {
+ if(type(v)=="object") {
+   for(let k in keys(v)) {
+     if((k=="jump" || k=="goto") && v[k] && v[k].target==n) return true;
+     if(reference(v[k],n)) return true;
+   }
+ } else if(type(v)=="array") for(let x in v) if(reference(x,n)) return true;
+ return false;
+}
+function gateRule(r) {
+ if(!r || type(r.expr)!="array" || length(r.expr)!=5) return false;
+ let e=r.expr;
+ return l4pair(e[0]) &&
+   same(e[1],{tproxy:{family:"ip",addr:"127.0.0.1",port:12347}}) &&
+   same(e[2],{mangle:{key:meta("mark"),value:{"|":[meta("mark"),1073741824]}}}) &&
+   counter(e[3]) && same(e[4],{accept:null});
+}
+function isOwnComment(o) { return !o.comment || o.comment=="xray-geo:v2"; }
+function oldChainShape(c) {
+ if(!c || !isOwnComment(c)) return false;
+ if(c.name=="xray_geo_tproxy") return !c.hook && !c.type;
+ if(c.type!="filter" || c.policy!="accept") return false;
+ if(c.name=="xray_geo_prerouting") return c.hook=="prerouting" && c.prio==-145;
+ if(c.prio!=-1) return false;
+ return c.name=="xray_geo_forward_guard" ? (c.hook=="forward" || c.hook=="postrouting") :
+        c.name=="xray_geo_socks_input" && (c.hook=="input" || c.hook=="prerouting");
+}
+function preProgram(pre,d,target,policy,allowStatic) {
+ if(length(pre)!=8 || type(d)!="string") return false;
+ let e0=pre[0].expr,e1=pre[1].expr,e2=pre[2].expr,e3=pre[3].expr,e4=pre[4].expr,e5=pre[5].expr,e6=pre[6].expr,e7=pre[7].expr;
+ let v=policy=="fail-open"?{return:null}:{drop:null};
+ return same(e0,[comparison(meta("iifname"),"!=",d),{return:null}]) &&
+   length(e1)==2 && nfProtoMatches(e1[0],"nfproto","!=","ipv4",2) && same(e1[1],{return:null}) &&
+   same(e2,[comparison({fib:{result:"type",flags:["daddr"]}},"==","local"),{return:null}]) &&
+   length(e3)==2 && prefixset(e3[0]) && same(e3[1],{return:null}) &&
+   same(e4,[comparison({payload:{protocol:"udp",field:"dport"}},"==",53),{return:null}]) &&
+   same(e5,[comparison({payload:{protocol:"tcp",field:"dport"}},"==",53),{return:null}]) &&
+   ((length(e6)==2 && l4pair(e6[0]) && same(e6[1],{jump:{target:target}})) || (allowStatic && gateRule(pre[6]))) &&
+   length(e7)==3 && l4pair(e7[0]) && counter(e7[1]) && same(e7[2],v);
+}
+function legacyChain(n) {
+ let c=chains[n], rows=allrows[n]||[], ours=guardrows[n]||[];
+ if(!c) return length(rows)==0;
+ if(!oldChainShape(c)) return false;
+ // Empty old chain objects survive "flush table". They are inert and
+ // deliberately not deleted. The same applies to exact NetBird accepts
+ // inserted into those old external hooks after the reload.
+ if(length(ours)==0) return true;
+ // Active old unmarked rules require the exact historical include
+ // (current, interrupted-update journal, or verified volatile copy).
+ let proven=old || c.comment=="xray-geo:v2";
+ if(!proven) {
+   proven=true; for(let r in ours) if(r.comment!="xray-geo:v2") proven=false;
+ }
+ if(!proven) return false;
+ for(let r in ours) if(!isOwnComment(r)) return false;
+ if(n=="xray_geo_tproxy") return length(ours)==1 && gateRule(ours[0]);
+ if(n=="xray_geo_prerouting") {
+   let d=ours[0].expr[0].match?.right;
+   return preProgram(ours,d,"xray_geo_tproxy","fail-closed",old) ||
+          preProgram(ours,d,"xray_geo_tproxy","fail-open",false);
+ }
+ return length(ours)==1 && ownGuard(ours[0],c);
+}
+function ready(mode,d,a,port,policy) {
+ for(let n in oldNames) if(length(guardrows[n]||[])) return false;
+ if(mode=="proxy") {
+   let n="xray_geo_safe_socks_input", rows=allrows[n];
+   for(let other in active) if(other!=n && length(allrows[other]||[])) return false;
+   if(!readyChain(n,"prerouting",-1) || length(rows)!=1 || !readyRule(rows[0]) || !ownGuard(rows[0],chains[n])) return false;
+   let e=rows[0].expr;
+   return e[0].match.right==d && e[1].match.right==a && e[2].match.right==int(port);
+ }
+ let n="xray_geo_safe_forward_guard", p="xray_geo_safe_prerouting", rows=allrows[n], pre=allrows[p], gate=chains["xray_geo_safe_tproxy"];
+ if(length(allrows["xray_geo_safe_socks_input"]||[])) return false;
+ let gateRows=allrows["xray_geo_safe_tproxy"]||[];
+ if(length(gateRows)>1 || (length(gateRows)==1 && !gateRule(gateRows[0]))) return false;
+ if(mode!="transparent" || !readyChain(n,"postrouting",-1) || length(rows)!=1 ||
+    !readyRule(rows[0]) || !ownGuard(rows[0],chains[n]) || rows[0].expr[0].match.right!=d ||
+    !readyChain(p,"prerouting",-145) || length(pre)!=8 || !gate || gate.comment!="xray-geo:v2" || gate.hook || gate.type) return false;
+ for(let i=0;i<8;i++) if(!readyRule(pre[i])) return false;
+ return preProgram(pre,d,"xray_geo_safe_tproxy",policy,false);
+}
+// Collect declarations first, independent of nft JSON ordering.
+for(let obj in table) {
+ let c=obj.chain;
  if(c && index(names,c.name)>=0) {
-   if(c.comment!="xray-geo:v2" && !(old && !c.comment)) exit(1);
-   kinds[c.name]=c.comment=="xray-geo:v2"?"v2":"old";
+   if(chains[c.name]) exit(1);
    chains[c.name]=c;
+   if(index(active,c.name)>=0 && c.comment!="xray-geo:v2") exit(1);
  }
- let r=item.rule;
- if(r && index(names,r.chain)>=0) {
-   if(r.chain=="xray_geo_forward_guard" || r.chain=="xray_geo_socks_input") {
-     if(!guardrows[r.chain]) guardrows[r.chain]=[];
-     let kind=netbirdAccept(r,chains[r.chain]);
-     if(kind!="") {
-       if(!injected[r.chain]) injected[r.chain]={};
-       if(injected[r.chain][kind]) exit(1);
-       injected[r.chain][kind]=true;
-       continue;
-     }
-     push(guardrows[r.chain],r);
+}
+for(let obj in table) {
+ let r=obj.rule;
+ if(!r) continue;
+ if(index(names,r.chain)<0) {
+   for(let n in names) if(reference(r,n)) exit(1);
+   continue;
+ }
+ if(!chains[r.chain]) exit(1);
+ if(!allrows[r.chain]) allrows[r.chain]=[];
+ push(allrows[r.chain],r);
+ if(!guardrows[r.chain]) guardrows[r.chain]=[];
+ if(index(oldNames,r.chain)>=0) {
+   let kind=netbirdAccept(r,chains[r.chain]);
+   if(kind!="") {
+     if(!injected[r.chain]) injected[r.chain]={};
+     if(injected[r.chain][kind]) exit(1);
+     injected[r.chain][kind]=true;
+     continue;
    }
-   if(r.comment=="xray-geo:v2") continue;
-   if(!old || r.comment) exit(1);
-   if(!body[r.chain]) body[r.chain]=[];
-   push(body[r.chain],r);
- }
+ } else if(r.comment!="xray-geo:v2") exit(1);
+ push(guardrows[r.chain],r);
 }
-// Permit exact old-hook NetBird forms only alongside a known xray-geo
-// drop rule. The injected rules are not ours and are not deleted by handle.
-for(let n in keys(injected)) {
- if(length(guardrows[n])!=1 || !ownGuard(guardrows[n][0],chains[n])) exit(1);
- if(kinds[n]=="v2" && guardrows[n][0].comment!="xray-geo:v2") exit(1);
- if(kinds[n]=="old" && (guardrows[n][0].comment || !old)) exit(1);
+for(let n in oldNames) if(!legacyChain(n)) exit(1);
+if(operation=="ready") exit(ready(ARGV[2],ARGV[3],ARGV[4],ARGV[5],ARGV[6])?0:3);
+if(operation=="inactive") {
+ for(let n in names) if(length(guardrows[n]||[])) exit(3);
+ exit(0);
 }
-for(let n in keys(body)) {
- if(kinds[n]!="old") exit(1);
- let rows=body[n];
- if(n=="xray_geo_tproxy"||n=="xray_geo_socks_input"||n=="xray_geo_forward_guard") {
-   if(length(rows)>1) exit(1);
- } else if(n=="xray_geo_prerouting" && length(rows)!=8) exit(1);
- for(let row in rows) {
-   for(let ex in row.expr) {
-     let k=keys(ex)[0];
-     if(index(["match","counter","return","drop","jump","tproxy","mangle","accept"],k)<0) exit(1);
-     if(k=="jump" && ex.jump.target!="xray_geo_tproxy") exit(1);
-     if(k=="tproxy" && (ex.tproxy.port!=12347 || ex.tproxy.addr!="127.0.0.1")) exit(1);
-   }
- }
+if(operation=="activegate") {
+ let rows=allrows["xray_geo_safe_tproxy"]||[];
+ exit(length(rows)==1 && gateRule(rows[0])?0:3);
 }
-' "$legacy" 2>/dev/null || { badpath 'inet fw4 / xray_geo_*' 'unowned live chain or rule'; return 1; }
+if(operation=="oldstatic") {
+ let pre=guardrows["xray_geo_prerouting"]||[];
+ if(length(pre)==8 && gateRule(pre[6])) print(pre[0].expr[0].match.right+"\n");
+ exit(0);
+}
+if(operation=="oldgate") {
+ let rows=guardrows["xray_geo_tproxy"]||[];
+ if(!length(rows)) exit(0);
+ if(length(rows)!=1 || type(rows[0].handle)!="int" || rows[0].handle<=0) exit(1);
+ print(sprintf("%d\n",rows[0].handle)); exit(0);
+}
+' "$legacy" "$@" 2>/dev/null || { rc=$?; [ "$rc" != 3 ] || return 1; badpath 'inet fw4 / xray_geo_*' 'unowned live chain or rule'; return 1; }
 }
 service_ownership() {
     local service
@@ -1215,7 +1352,7 @@ render_firewall() {
     printf '# Managed by xray-geo v2.\n'
     if [ "$mode" = proxy ]; then
         cat <<NFT
-chain xray_geo_socks_input {
+chain xray_geo_safe_socks_input {
     type filter hook prerouting priority filter - 1; policy accept;
     comment "xray-geo:v2";
     iifname != "$lan_device" ip daddr $address tcp dport $port counter drop comment "xray-geo:v2"
@@ -1227,7 +1364,7 @@ chain $TPROXY_CHAIN {
     comment "xray-geo:v2";
 }
 
-chain xray_geo_prerouting {
+chain xray_geo_safe_prerouting {
     type filter hook prerouting priority mangle + 5; policy accept;
     comment "xray-geo:v2";
     iifname != "$lan_device" return comment "xray-geo:v2"
@@ -1240,7 +1377,7 @@ chain xray_geo_prerouting {
     meta l4proto { tcp, udp } counter $verdict comment "xray-geo:v2"
 }
 
-chain xray_geo_forward_guard {
+chain xray_geo_safe_forward_guard {
     type filter hook postrouting priority filter - 1; policy accept;
     comment "xray-geo:v2";
     iifname "$lan_device" meta nfproto ipv4 meta mark & $route_mark == $route_mark counter drop comment "xray-geo:v2"
@@ -1249,22 +1386,30 @@ NFT
     fi
 }
 guard_present() {
-    local preroute forward verdict=drop
-    live_checks || return 1
-    if [ "$mode" = proxy ]; then socks_guard_loaded; return; fi
-    [ "${failure_policy:-fail-closed}" != fail-open ] || verdict=return
-    guard_hook_current xray_geo_forward_guard postrouting || return 1
-    /usr/sbin/nft list chain inet fw4 "$TPROXY_CHAIN" >/dev/null 2>&1 || return 1
-    preroute=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_prerouting 2>/dev/null) &&
-        forward=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_forward_guard 2>/dev/null) || return 1
-    printf '%s\n' "$preroute" | awk -v d="$lan_device" -v v="$verdict" '
-        index($0, "iifname != \"" d "\" return") { device++ }
-        /meta l4proto .* jump xray_geo_tproxy/ { jump=NR }
-        /meta l4proto .* counter / && index($0, " " v " comment \"xray-geo:v2\"") { fallback=NR }
-        END { exit !(device==1 && jump && fallback>jump) }' &&
-    printf '%s\n' "$forward" | awk -v d="$lan_device" '
-        index($0, "iifname \"" d "\"") && /meta mark/ && /(0x40000000|1073741824)/ && / counter / && / drop comment "xray-geo:v2"/ { guard++ }
-        END { exit !(guard==1) }'
+    live_checks ready "$mode" "$lan_device" "${address:-}" "${port:-}" "${failure_policy:-fail-closed}"
+}
+close_legacy_gate() {
+    local h
+    h=$(live_checks oldgate) || return 1
+    [ -n "$h" ] || return 0
+    case "$h" in *[!0-9]*) return 1;; esac
+    /usr/sbin/nft delete rule inet fw4 xray_geo_tproxy handle "$h" || return 1
+}
+stage_legacy_static_if_needed() (
+    # Old static TPROXY cannot be removed as an isolated rule without
+    # risking a bypass. Load the safe fail-closed guard while Xray still
+    # runs; if fw4 fails, keep the old working process and report failure.
+    lan_device=$(live_checks oldstatic) || return 1
+    [ -n "$lan_device" ] || return 0
+    valid_dev "$lan_device" || return 1
+    mode=transparent; failure_policy=fail-closed; address=127.0.0.1; port=$PORT
+    ensure_guard
+)
+remember_legacy_firewall() {
+    if legacy_fw_evidence "$FIREWALL"; then
+        mkdir -p "$RUN" && chmod 700 "$RUN" &&
+            atomic_file "$FIREWALL" "$RUN/legacy-firewall.nft" 600 || return 1
+    fi
 }
 ensure_guard() {
     local changed=0
@@ -1274,6 +1419,7 @@ ensure_guard() {
             { printf 'table inet xray_geo_check_%s {\n' "$$"; cat "$work/guard"; printf '}\n'; } >"$work/nft.check"
             /usr/sbin/nft -c -f "$work/nft.check" >/dev/null 2>&1 || { note 'nft syntax/capability check failed; guard not replaced'; return 1; }
         fi
+        remember_legacy_firewall || return 1
         atomic_file "$work/guard" "$FIREWALL" 644 || return 1
         changed=1
     fi
@@ -1286,16 +1432,18 @@ ensure_guard() {
 }
 remove_guard() {
     if [ -f "$FIREWALL" ]; then
-        known_firewall || return 1
+        known_firewall && remember_legacy_firewall || return 1
         cp -p "$FIREWALL" "$work/prior.nft" && rm "$FIREWALL" || return 1
         if ! fw4 check >/dev/null 2>&1 || ! fw4 reload >/dev/null 2>&1; then
             atomic_file "$work/prior.nft" "$FIREWALL" 644
             return 1
         fi
-    elif [ -x /usr/sbin/nft ] && /usr/sbin/nft list chains 2>/dev/null | awk '$1=="table" {inside=($2=="inet" && $3=="fw4")} inside && $1=="chain" && $2~/^xray_geo_(tproxy|prerouting|forward_guard|socks_input)$/ {found=1} END{exit !found}'; then
+    elif [ -x /usr/sbin/nft ] && /usr/sbin/nft list chains 2>/dev/null | awk '$1=="table" {inside=($2=="inet" && $3=="fw4")} inside && $1=="chain" && $2~/^xray_geo_(safe_)?(tproxy|prerouting|forward_guard|socks_input)$/ {found=1} END{exit !found}'; then
         # The include may already have disappeared. Existing named chains passed live_checks.
         fw4 check >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || return 1
     fi
+    live_checks inactive || return 1
+    rm -f "$RUN/legacy-firewall.nft"
 }
 base_missing() {
     local cmd
@@ -1354,23 +1502,7 @@ healthy_listeners() {
         { [ "$mode" != transparent ] || xray_listening udp; }
 }
 gate_present() {
-    /usr/sbin/nft -j list chain inet fw4 "$TPROXY_CHAIN" 2>/dev/null | ucode -S -e '
-import { readfile } from "fs";
-let nft=json(readfile("/dev/stdin")).nftables, count=0;
-for(let obj in nft) {
- let r=obj.rule; if(!r) continue;
- if(r.chain!="xray_geo_tproxy"||r.comment!="xray-geo:v2") exit(1);
- let proxy=false,mark=false,accept=false;
- for(let e in r.expr) {
-    if(e.tproxy) proxy=e.tproxy.addr=="127.0.0.1" && e.tproxy.port==12347;
-    if(e.mangle) { let b=e.mangle.value?.["|"];
-      mark=e.mangle.key?.meta?.key=="mark" && type(b)=="array" &&
-           b[0]?.meta?.key=="mark" && (b[1]==1073741824||b[1]=="0x40000000"); }
-    if("accept" in e) accept=true;
- }
- if(!proxy||!mark||!accept) exit(1); count++;
-}
-exit(count==1?0:1);' 2>/dev/null
+    live_checks activegate
 }
 generation_signature() {
     # "Listening on the right port" does not prove which same-mode configuration
@@ -1415,7 +1547,7 @@ ROUTES
     fi
     if [ -x /usr/sbin/nft ] && /usr/sbin/nft -j list table inet fw4 2>/dev/null |
         jsonfilter -e '@.nftables[@.rule.comment="xray-geo:v2"].rule.chain' 2>/dev/null |
-        grep -Eq '^xray_geo_(tproxy|prerouting|forward_guard|socks_input)$'; then return 0; fi
+        grep -Eq '^xray_geo_(safe_)?(tproxy|prerouting|forward_guard|socks_input)$'; then return 0; fi
     return 1
 }
 close_verifiable_unsafe_gate() {
@@ -1482,6 +1614,7 @@ disable_native_boot() {
 deactivate_v2() {
     local kind old rest
     kind=$(route_kind)
+    if [ -x /usr/sbin/nft ]; then close_legacy_gate && route_close_gate || return 1; fi
     if [ "$(classify_uci)" = managed ]; then
         if [ -x "$XRAY_INIT" ]; then stop_xray_process || return 1; fi
         disable_native_boot && set_uci 0 || return 1
@@ -1520,6 +1653,9 @@ reconcile() {
     load_bundle "$SAVED" || { note 'invalid saved configuration: restore a known backup'; return 1; }
     close_verifiable_unsafe_gate || return 1
     preflight || return 1
+    # Before any listener or route changes, close the proven historical
+    # dynamic TPROXY. If fw4 staging fails the old fallback remains closed.
+    if [ -x /usr/sbin/nft ]; then close_legacy_gate || return 1; fi
     kind=$(route_kind)
     # Save the old device before replacing a route shim or switching modes.
     if [ "$kind" != absent ]; then old=$(route_device); else old=$lan_device; fi
@@ -1542,7 +1678,7 @@ reconcile() {
     if [ -x "$XRAY_INIT" ] && "$XRAY_INIT" running >/dev/null 2>&1; then
         if ! read_listener || [ "$listener_mode" != "$mode" ] ||
            { [ "$mode" = proxy ] && { [ "$listener_port" != "$port" ] || [ "$listener_address" != "$address" ]; }; }; then
-            stop_xray_process || return 1
+            stage_legacy_static_if_needed && stop_xray_process || return 1
         fi
     fi
     # Stage a fallback *without* a tproxy instruction before dependencies/routing.
@@ -1878,14 +2014,20 @@ begin_update() {
         mv "$dest" "$STATE/.update" || return 1
 }
 rollback_update() {
-    local tx=$STATE/.update f n=0 link mode=transparent desired=disabled lan_device=lo eager=0
+    local tx=$STATE/.update f n=0 link perm mode=transparent desired=disabled lan_device=lo eager=0
     [ -d "$tx" ] && [ ! -L "$tx" ] && regular "$tx/format" && [ "$(cat "$tx/format")" = xray-geo-update-v2 ] || return 1
     path_checks || return 1
     [ "$(classify_uci)" != foreign ] || { badpath "$XRAY_UCI" 'changed during update; automatic rollback refused'; return 1; }
     note 'rolling back interrupted/failed manager update'
+    live_checks || return 1
+    if regular "$tx/11.file"; then
+        (FIREWALL=$tx/11.file; known_firewall) || return 1
+    fi
+    if [ -x /usr/sbin/nft ]; then
+        stage_legacy_static_if_needed && close_legacy_gate && route_close_gate || return 1
+    fi
     if [ -x "$MANAGER" ] && "$MANAGER" running >/dev/null 2>&1; then "$MANAGER" stop || return 1; fi
     if managed_xray_pid >/dev/null 2>&1; then stop_xray_process || return 1; fi
-    if [ -f "$FIREWALL" ] && known_firewall && [ -x /usr/sbin/nft ]; then live_checks && route_close_gate || return 1; fi
     if [ -s "$SAVED" ] && load_bundle "$SAVED" && [ "$mode" = transparent ] &&
        command -v ip >/dev/null && apk info -e ip-full >/dev/null 2>&1; then route_remove_owned || return 1; fi
     transaction_paths >"$work/paths"
@@ -1899,8 +2041,9 @@ rollback_update() {
             esac
             safe_link "$f" "$link" || return 1
         elif regular "$tx/$n.file"; then
+            perm=$(file_mode "$tx/$n.file") || return 1
             if [ -L "$f" ]; then rm "$f" || return 1; fi
-            atomic_file "$tx/$n.file" "$f" "$(stat -c %a "$tx/$n.file")" || return 1
+            atomic_file "$tx/$n.file" "$f" "$perm" || return 1
         else rm -f "$f" || return 1; fi
     done <"$work/paths"
     # A v1.0–1.4.0 include embeds live TPROXY. Never reload it while the

@@ -192,7 +192,7 @@ class Lifecycle(unittest.TestCase):
                 item=obj.get("chain") or obj["rule"]
                 if not legacy and item.get("handle") not in (306,307): item["comment"]="xray-geo:v2"
             table=json.loads(json.dumps(table).replace("br-lan","lab-lan"))
-            old=(REPO/"tests/fixtures/1.4-transparent.nft").read_text() if legacy else fw.read_text().replace("hook postrouting","hook forward")
+            old=(REPO/"tests/fixtures/1.4-transparent.nft").read_text() if legacy else fw.read_text().replace("xray_geo_safe_","xray_geo_").replace("hook postrouting","hook forward")
             fw.write_text(old); (self.f/"firewall").write_text(old)
             (self.f/"table-override").write_text(json.dumps(table))
             self.cli("doctor",ok=False)
@@ -200,7 +200,54 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("hook postrouting priority filter - 1", fw.read_text())
             self.assertEqual((self.f/"netbird").read_bytes(),netbird)
             self.assertTrue((self.f/"gate").exists())
+            (self.f/"netbird-inject").write_text("yes")
             self.cli("doctor")
+        self.cli("disable")
+        self.assertFalse((self.f/"gate").exists())
+        self.assertEqual((self.f/"netbird").read_bytes(),netbird)
+
+    def test_old_gate_closed_before_failed_firewall_reload(self):
+        self.install(); self.apply()
+        fw=self.r/"etc/nftables.d/95-xray-geo.nft";old=(REPO/"tests/fixtures/1.4-transparent.nft").read_text()
+        fw.write_text(old);(self.f/"firewall").write_text(old)
+        actual=json.loads((REPO/"tests/fixtures/netbird-forward.json").read_text())
+        (self.f/"table-override").write_text(json.dumps(actual).replace("br-lan","lab-lan"))
+        (self.f/"invalid-fw").write_text("yes")
+        self.cli("repair",ok=False)
+        after=json.loads((self.f/"table-override").read_text())["nftables"]
+        handles=[x["rule"]["handle"] for x in after if "rule" in x]
+        self.assertNotIn(297,handles,"old interception remained open after failed fw4")
+        self.assertIn(306,handles); self.assertIn(307,handles); self.assertIn(233,handles)
+        (self.f/"invalid-fw").unlink()
+        self.cli("repair"); self.cli("doctor")
+
+    def test_interrupted_legacy_install_journal_recovers_without_stat(self):
+        self.install(); self.apply()
+        self.script("bin/stat",'echo "unexpected stat" >&2; exit 127')
+        cfg=(self.s/"config.json").read_bytes()
+        fw=self.r/"etc/nftables.d/95-xray-geo.nft"
+        old=(REPO/"tests/fixtures/1.4-transparent.nft").read_text()
+        fw.write_text(old); (self.f/"firewall").write_text(old)
+        actual=json.loads((REPO/"tests/fixtures/netbird-forward.json").read_text())
+        (self.f/"table-override").write_text(json.dumps(actual).replace("br-lan","lab-lan"))
+        # Simulate the reported cut: durable candidate journal + new disk
+        # include, but the live rules/old chain declarations are unchanged.
+        killed=self.r/"kill-legacy-install";source=self.src.read_text()
+        anchor='        atomic_file "$work/guard" "$FIREWALL" 644 || return 1'
+        self.assertIn(anchor,source)
+        killed.write_text(source.replace(anchor,anchor+"\n        kill -KILL $$"))
+        self.cli("install",src=killed,ok=False)
+        self.assertEqual((self.s/".update/11.file").read_text(),old)
+        self.assertIn("xray_geo_safe_forward_guard",fw.read_text())
+        self.cli("install",src=self.src)
+        self.assertFalse((self.s/".update").exists())
+        self.assertEqual((self.s/"config.json").read_bytes(),cfg)
+        self.assertTrue((self.f/"gate").exists())
+        self.cli("doctor")
+        self.cli("disable")
+        self.cli("uninstall")
+        self.assertFalse((self.f/"gate").exists())
+        self.assertEqual((self.f/"netbird").read_text(),NETBIRD)
 
     def test_active_v14_migration_effective_rules_survive_subsequent_apply(self):
         self.install(); self.apply(); active=(self.s/"config.json").read_bytes()

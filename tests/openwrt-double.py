@@ -20,26 +20,68 @@ def done(b): sys.exit(0 if b else 1)
 def emit(obj): print(json.dumps(obj))
 def cfg(): return r/"etc/xray-geo/config.json"
 def nftfile(): return r/"etc/nftables.d/95-xray-geo.nft"
+FIXTURE=json.loads((Path(__file__).resolve().parent/"fixtures/netbird-forward.json").read_text())["nftables"]
+def meta(k): return {"meta":{"key":k}}
+def comparison(left,op,right): return {"match":{"left":left,"op":op,"right":right}}
+def ctr(): return {"counter":{"packets":0,"bytes":0}}
+def guard_expr(n,line):
+    dev=re.search(r'iifname (?:!= )?"([^"]+)"',line)
+    verdict={"drop":None} if " counter drop" in line else {"return":None}
+    if not dev: return [{"drop":None}]
+    if n=="xray_geo_forward_guard":
+        return [comparison(meta("iifname"),"==",dev[1]),comparison(meta("nfproto"),"==","ipv4"),comparison({"&":[meta("mark"),1073741824]},"==",1073741824),ctr(),verdict]
+    m=re.search(r"ip daddr ([0-9.]+) tcp dport (\d+)",line)
+    if not m: return [{"drop":None}]
+    return [comparison(meta("iifname"),"!=",dev[1]),comparison({"payload":{"protocol":"ip","field":"daddr"}},"==",m[1]),comparison({"payload":{"protocol":"tcp","field":"dport"}},"==",int(m[2])),ctr(),verdict]
+def gate_expr():
+    return [comparison(meta("l4proto"),"==",{"set":["tcp","udp"]}),{"tproxy":{"family":"ip","addr":"127.0.0.1","port":12347}},{"mangle":{"key":{"meta":{"key":"mark"}},"value":{"|":[{"meta":{"key":"mark"}},1073741824]}}},ctr(),{"accept":None}]
 def table():
     if get("table-override"): return json.loads(get("table-override"))
-    rules=get("firewall"); out=[]
+    rules=get("firewall"); out=[]; handle=100
+    preroute=[x["rule"] for x in FIXTURE if x.get("rule",{}).get("chain")=="xray_geo_prerouting"]
+    cache=json.loads(get("chain-cache","{}"))
+    current=set()
     for n,body in re.findall(r"^chain (\w+) \{\n(.*?)^\}",rules,flags=re.M|re.S):
-        attr=dict(family="inet",table="fw4",name=n)
+        current.add(n); core=n.replace("xray_geo_safe_","xray_geo_")
+        attr=dict(family="inet",table="fw4",name=n,handle=handle);handle+=1
         hook=re.search(r"type filter hook (\w+) priority (.*?); policy accept;",body)
         if hook: attr.update(type="filter",hook=hook[1],prio=-145 if hook[1]=="prerouting" and "mangle" in hook[2] else -1,policy="accept")
         if 'comment "xray-geo:v2";' in body: attr["comment"]="xray-geo:v2"
+        if n in cache:
+            # nft flush table retains chain objects, including immutable hook
+            # and original userdata. It does NOT add comments to an old object.
+            attr=cache[n]
         out.append({"chain":attr})
+        seq=0
         for l in body.splitlines():
             if not l.strip() or l.lstrip().startswith(("type ","comment ")): continue
-            e={"match":{}} if " return" in l else {"drop":None}
-            rr=dict(chain=n,expr=[e])
+            expr=[{"match":{}}] if " return" in l else [{"drop":None}]
+            if core=="xray_geo_prerouting" and seq<len(preroute):
+                expr=json.loads(json.dumps(preroute[seq]["expr"]))
+                if seq==0:
+                    dev=re.search(r'iifname != "([^"]+)"',l)
+                    if dev: expr[0]["match"]["right"]=dev[1]
+                if seq==6:
+                    if "tproxy ip to" in l: expr=gate_expr()
+                    elif "xray_geo_safe_tproxy" in l: expr[-1]={"jump":{"target":"xray_geo_safe_tproxy"}}
+                if seq==7 and "counter return" in l: expr[-1]={"return":None}
+            elif core in ("xray_geo_forward_guard","xray_geo_socks_input"):
+                expr=guard_expr(core,l)
+            rr=dict(family="inet",table="fw4",chain=n,handle=handle,expr=expr);handle+=1;seq+=1
             if 'comment "xray-geo:v2"' in l: rr["comment"]="xray-geo:v2"
             out.append({"rule":rr})
+    for n,attr in cache.items():
+        if n not in current:
+            out.append({"chain":attr})
+            if n=="xray_geo_forward_guard" and attr.get("hook")=="forward" and get("netbird-inject"):
+                out.extend(x for x in FIXTURE if x.get("rule",{}).get("handle") in (306,307))
     if get("gate"):
-        x={"chain":"xray_geo_tproxy","expr":[{"tproxy":{"addr":"127.0.0.1","port":12347}},{"mangle":{"key":{"meta":{"key":"mark"}},"value":{"|":[{"meta":{"key":"mark"}},1073741824]}}},{"accept":None}]}
-        if 'comment "xray-geo:v2"' in get("gate"): x["comment"]="xray-geo:v2"
-        out.append({"rule":x})
-    if get("foreign-fw"): out.append({"rule":{"chain":"xray_geo_tproxy","expr":[{"drop":None}]}})
+        n="xray_geo_safe_tproxy" if "xray_geo_safe_tproxy" in current else "xray_geo_tproxy"
+        if n in current:
+            x={"family":"inet","table":"fw4","chain":n,"handle":handle,"expr":gate_expr()}
+            if 'comment "xray-geo:v2"' in get("gate"): x["comment"]="xray-geo:v2"
+            out.append({"rule":x})
+    if get("foreign-fw"): out.append({"rule":{"chain":"xray_geo_safe_tproxy","expr":[{"drop":None}]}})
     return {"nftables":out}
 if name=="manager-control":
     state="manager"; op=a[-1]
@@ -82,6 +124,11 @@ elif name=="ip":
 elif name=="nft":
     cmd=" ".join(a); rules=get("firewall")
     if cmd.startswith("-c -f"): done(not get("invalid-nft"))
+    elif cmd.startswith("delete rule inet fw4 xray_geo_tproxy handle "):
+        h=int(a[-1]);t=table();prior=t["nftables"]
+        rows=[x for x in prior if not (x.get("rule",{}).get("chain")=="xray_geo_tproxy" and x["rule"].get("handle")==h)]
+        if len(rows)!=len(prior)-1: sys.exit(1)
+        put("table-override",json.dumps({"nftables":rows}));rm("gate");record("legacy gate close")
     elif cmd=="list tables": print("table inet fw4")
     elif cmd=="list chains":
         print("table inet fw4 {"); [print("chain",x["chain"]["name"],"{") for x in table()["nftables"] if "chain" in x]; print("}")
@@ -98,9 +145,17 @@ elif name=="nft":
         put("gate",script); record("gate open")
     else: sys.exit(2)
 elif name=="fw4":
-    if a[0]=="check": done(not get("invalid-fw"))
+    # Actual OpenWrt fw4 first flushes table inet fw4, preserving base-chain
+    # objects. A later same-name declaration must keep its hook and priority.
+    existing={x["chain"]["name"]:x["chain"] for x in table()["nftables"] if "chain" in x}
+    candidate=nftfile().read_text() if nftfile().exists() else ""
+    clash=False
+    for n,hook in re.findall(r"^chain (\w+) \{\n\s*type filter hook (\w+) ",candidate,flags=re.M):
+        if n in existing and existing[n].get("hook")!=hook: clash=True
+    if a[0]=="check": done(not get("invalid-fw") and not clash)
     elif a[0]=="reload":
-        if get("invalid-fw"): sys.exit(1)
+        if get("invalid-fw") or clash: sys.exit(1)
+        put("chain-cache",json.dumps(existing))
         put("firewall",nftfile().read_text() if nftfile().exists() else ""); rm("gate"); rm("table-override"); record("fw4 reload")
 elif name=="apk":
     a=[v for v in a if v not in ["--timeout","15"]]; pkgs=set(get("packages").split())

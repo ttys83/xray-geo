@@ -7,7 +7,12 @@ img=$(realpath "$1")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-(cd "$tmp"; printf '%s  %s\n' 11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95acb1e "$img" | sha256sum -c -)
+sum=$(sha256sum "$img" | cut -d " " -f1)
+case "$sum" in
+    11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95acb1e) version=25.12.0;;
+    abfb7f4c6d9bd0be7da610ae4eff3918a64c8c4373e9128d653adc27535e8651) version=25.12.7;;
+    *) echo "Unexpected OpenWrt rootfs digest" >&2; exit 1;;
+esac
 fresh() { mkdir -p "$1"; tar -xzf "$img" -C "$1" --exclude=dev --exclude=./dev; mkdir -p "$1/dev" "$1/proc" "$1/tmp"; rm -f "$1/bin/mount"; cp "$tmp/mount-info" "$1/bin/mount"; }
 # The sandbox itself is tmpfs. Present a normal overlay mount *listing* to the
 # unmodified upstream backup code; the stub cannot mount or unmount anything.
@@ -42,4 +47,4 @@ for pair in 'a b' 'b c'; do
     fresh "$to"; cp "$from/tmp/checked.tgz" "$to/tmp/restore.tgz"
     inside "$to" 'cd /; tar xzf /tmp/restore.tgz; test -x /usr/bin/xray-geo; test "$(readlink /etc/rc.d/S95xray-geo)" = ../init.d/xray-geo; test "$(cat /etc/xray-geo/saved.json)" = test-fixture'
 done
-printf 'PASS: stock OpenWrt 25.12.0 sysupgrade -l, -b and archive restoration across two successive fresh roots; no image flashed.\n'
+printf 'PASS: stock OpenWrt %s sysupgrade -l, -b and archive restoration across two successive fresh roots; no image flashed.\n' "$version"

@@ -5,11 +5,15 @@ cd "$(dirname "$0")/.."
 case "$(uname -sm)" in 'Linux x86_64') ;; *) echo 'OpenWrt userspace runner requires x86_64 Linux' >&2; exit 1;; esac
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
-rootfs=openwrt-25.12.0-x86-64-rootfs.tar.gz
+rootfs=openwrt-25.12.7-x86-64-rootfs.tar.gz
 if [ -n "${OPENWRT_ROOTFS_TAR:-}" ]; then cp "$OPENWRT_ROOTFS_TAR" "$t/rootfs.tgz"; else
-    curl -fsSL "https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/$rootfs" -o "$t/rootfs.tgz"
+    curl -fsSL "https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/$rootfs" -o "$t/rootfs.tgz"
 fi
-(cd "$t"; printf '%s  rootfs.tgz\n' 11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95acb1e | sha256sum -c -)
+sum=$(sha256sum "$t/rootfs.tgz" | cut -d " " -f1)
+case "$sum" in
+    11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95acb1e|abfb7f4c6d9bd0be7da610ae4eff3918a64c8c4373e9128d653adc27535e8651) ;;
+    *) echo "Unexpected OpenWrt rootfs digest" >&2; exit 1;;
+esac
 r=$t/root; mkdir -p "$r" "$t/bin"
 tar xzf "$t/rootfs.tgz" -C "$r" --exclude=./dev --exclude=dev
 tool() {
