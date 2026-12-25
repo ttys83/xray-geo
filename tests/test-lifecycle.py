@@ -180,6 +180,28 @@ class Lifecycle(unittest.TestCase):
         self.cli("repair",ok=False)
         self.assertNotIn("tproxy ip to",fw.read_text()); self.assertIn("counter drop",fw.read_text())
         self.assertFalse((self.s/"saved.json").exists())
+    def test_netbird_injected_guard_migrates_without_touching_netbird(self):
+        self.install(); self.apply()
+        fw=self.r/"etc/nftables.d/95-xray-geo.nft"
+        original=json.loads((REPO/"tests/fixtures/netbird-forward.json").read_text())
+        netbird=(self.f/"netbird").read_bytes()
+        for legacy in (False,True):
+            import copy
+            table=copy.deepcopy(original)
+            for obj in table["nftables"]:
+                item=obj.get("chain") or obj["rule"]
+                if not legacy and item.get("handle") not in (306,307): item["comment"]="xray-geo:v2"
+            table=json.loads(json.dumps(table).replace("br-lan","lab-lan"))
+            old=(REPO/"tests/fixtures/1.4-transparent.nft").read_text() if legacy else fw.read_text().replace("hook postrouting","hook forward")
+            fw.write_text(old); (self.f/"firewall").write_text(old)
+            (self.f/"table-override").write_text(json.dumps(table))
+            self.cli("doctor",ok=False)
+            self.cli("repair")
+            self.assertIn("hook postrouting priority filter - 1", fw.read_text())
+            self.assertEqual((self.f/"netbird").read_bytes(),netbird)
+            self.assertTrue((self.f/"gate").exists())
+            self.cli("doctor")
+
     def test_active_v14_migration_effective_rules_survive_subsequent_apply(self):
         self.install(); self.apply(); active=(self.s/"config.json").read_bytes()
         (self.s/"saved.json").unlink(); (self.s/"rules.txt").write_text("")

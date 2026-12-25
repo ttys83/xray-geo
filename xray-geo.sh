@@ -451,8 +451,24 @@ add rule inet fw4 $TPROXY_CHAIN $(tproxy_rule)
 EOF_NFT
 }
 # END ROUTING
+guard_hook_current() {
+    /usr/sbin/nft -j list chain inet fw4 "$1" 2>/dev/null | ucode -S -e '
+import { readfile } from "fs";
+let t=json(readfile("/dev/stdin")).nftables, count=0, hook=0;
+for(let obj in t) {
+ let c=obj.chain, r=obj.rule;
+ if(c && c.name==ARGV[0] && c.type=="filter" && c.hook==ARGV[1] &&
+    c.prio==-1 && c.policy=="accept" && c.comment=="xray-geo:v2") hook++;
+ if(r && r.chain==ARGV[0]) {
+   if(r.comment!="xray-geo:v2") exit(1);
+   count++;
+ }
+}
+exit(count==1 && hook==1 ? 0 : 1);' "$1" "$2" 2>/dev/null
+}
 socks_guard_loaded() {
     local rule
+    guard_hook_current xray_geo_socks_input prerouting || return 1
     rule=$(sed -n 's/^ *\(iifname != .* tcp dport [0-9][0-9]*\) counter drop.*$/\1/p' "$FIREWALL") || return 1
     [ -n "$rule" ] || return 1
     /usr/sbin/nft -n list chain inet fw4 xray_geo_socks_input | awk -v rule="$rule" '
@@ -960,6 +976,8 @@ known_firewall() (
     for mode in transparent proxy; do
         for failure_policy in fail-open fail-closed; do
             [ "$sum" != "$(render_firewall | norm_fw | digest)" ] || return 0
+            # Recognize the original marked template for migration only.
+            [ "$sum" != "$(render_firewall | sed -e 's/hook postrouting priority filter - 1/hook forward priority filter - 1/' -e 's/hook prerouting priority filter - 1/hook input priority filter - 1/' | norm_fw | digest)" ] || return 0
         done
     done
     return 1
@@ -990,7 +1008,7 @@ known_cli() {
     if [ -f "$0" ] && cmp -s "$0" "$1"; then return 0; fi
     local sum
     sum=$(digest <"$1")
-    case "$sum" in 049ee8f4d0260e34615064bb674fef0106d1fbe1af28cc9029b3ce6dc2e99215|079086129b2841d5b31a5945760bcee41736f2bf6fbc0bad73192401af065de2|0ba80fcb664d0260d721cc67bd95867c2da74ab4eb7d2d05d0b59a12c6589d71|0efce13eb2b5e930406053c514dd9eeb048924249d433fea99e73aa48026622f|2b110d7bbf0ba9cb045ccecd7c62f8d32ca36385f619c345f2ca1f851631cb97|2d0edf06e52435bfe21b86d43192e220df55499a38f9a813bc763be19a0b6e57|5b92077c2a6869995267d66e3739f95e5a76734987730f49ab96416d06344cd0|5c26dae6017e1bf9f88429f7734216a52223453376257c0ec2f003243a6c03df|6ef7effa46b744d44ab71a3a77cb53adc613a4dc48dea139d4d3fc4914c91f57|b1c92dd5609e7c17d293be63e4e539f34658e8171dbdd75f818a607522827604|b82a5817a50c3aba459ec6b8406b965ae9c8f97056b4af3afc16c2dc2a72e30d|c5c6d0ca48f2006f76c8219cac371fc82f8c10a2f9a08e46270d25c3fa81a78f|d624e9d1e2e33edc25d4a0cc215406d6d02363d2b264a361ff69a6e125e36c34|ddc1c55935fda4f6c4ffb6a9b4e5a3d6ec7de59349045e1978c6f2581c39f38f|df2811ef064dd985f6574d69000346429509e5e27ee166c20737dad0c9a75d43|e6dd9f8eae0f344d9acbe461ba745c917a838cbd318abb7af7de00d7950a2a20) return 0;; esac
+    case "$sum" in 049ee8f4d0260e34615064bb674fef0106d1fbe1af28cc9029b3ce6dc2e99215|079086129b2841d5b31a5945760bcee41736f2bf6fbc0bad73192401af065de2|0ba80fcb664d0260d721cc67bd95867c2da74ab4eb7d2d05d0b59a12c6589d71|0efce13eb2b5e930406053c514dd9eeb048924249d433fea99e73aa48026622f|2b110d7bbf0ba9cb045ccecd7c62f8d32ca36385f619c345f2ca1f851631cb97|2d0edf06e52435bfe21b86d43192e220df55499a38f9a813bc763be19a0b6e57|5b92077c2a6869995267d66e3739f95e5a76734987730f49ab96416d06344cd0|5c26dae6017e1bf9f88429f7734216a52223453376257c0ec2f003243a6c03df|6ef7effa46b744d44ab71a3a77cb53adc613a4dc48dea139d4d3fc4914c91f57|b1c92dd5609e7c17d293be63e4e539f34658e8171dbdd75f818a607522827604|b82a5817a50c3aba459ec6b8406b965ae9c8f97056b4af3afc16c2dc2a72e30d|c5c6d0ca48f2006f76c8219cac371fc82f8c10a2f9a08e46270d25c3fa81a78f|d624e9d1e2e33edc25d4a0cc215406d6d02363d2b264a361ff69a6e125e36c34|ddc1c55935fda4f6c4ffb6a9b4e5a3d6ec7de59349045e1978c6f2581c39f38f|df2811ef064dd985f6574d69000346429509e5e27ee166c20737dad0c9a75d43|e6dd9f8eae0f344d9acbe461ba745c917a838cbd318abb7af7de00d7950a2a20|79ddaa7e4b30d3fcb8207f9a87a4693f314d5a139fa5db643891bea9142fed0f) return 0;; esac
     if regular "$STATE/.update/candidate.sha256" && [ "$sum" = "$(cat "$STATE/.update/candidate.sha256")" ]; then return 0; fi
     regular "$STATE/engine.sha256" && [ "$sum" = "$(cat "$STATE/engine.sha256")" ]
 }
@@ -1032,19 +1050,90 @@ live_checks() {
 import { readfile } from "fs";
 let table=json(readfile("/dev/stdin")).nftables, old=ARGV[0]=="1", kinds={}, body={};
 let names=["xray_geo_tproxy","xray_geo_prerouting","xray_geo_forward_guard","xray_geo_socks_input"];
+let chains={}, injected={}, guardrows={};
+function same(a,b) {
+ if(type(a)!=type(b)) return false;
+ if(type(a)=="object") {
+   if(length(keys(a))!=length(keys(b))) return false;
+   for(let k in keys(a)) if(index(keys(b),k)<0 || !same(a[k],b[k])) return false;
+   return true;
+ }
+ if(type(a)=="array") {
+   if(length(a)!=length(b)) return false;
+   for(let i=0;i<length(a);i++) if(!same(a[i],b[i])) return false;
+   return true;
+ }
+ return a==b;
+}
+function meta(key) { return {meta:{key:key}}; }
+function comparison(left,op,right) { return {match:{left:left,op:op,right:right}}; }
+function counter(e) {
+ let c=e.counter;
+ return type(c)=="object" && length(keys(e))==1 && length(keys(c))==2 &&
+   index(keys(c),"packets")>=0 && index(keys(c),"bytes")>=0 && c.packets>=0 && c.bytes>=0;
+}
+function netbirdAccept(r,c) {
+ if(!c || c.type!="filter" || c.prio!=-1 || c.policy!="accept" || r.comment) return "";
+ if(c.name=="xray_geo_forward_guard" && c.hook!="forward") return "";
+ if(c.name=="xray_geo_socks_input" && c.hook!="input") return "";
+ if(c.name!="xray_geo_forward_guard" && c.name!="xray_geo_socks_input") return "";
+ let e=r.expr;
+ if(length(e)==3 && same(e[0],comparison(meta("iifname"),"==","wt0")) &&
+    counter(e[1]) && same(e[2],{accept:null})) return "iif";
+ if(c.name=="xray_geo_forward_guard" && length(e)==4 &&
+    same(e[0],comparison(meta("oifname"),"==","wt0")) &&
+    (same(e[1],comparison({ct:{key:"state"}},"in",["established","related"])) ||
+     same(e[1],comparison({ct:{key:"state"}},"in",["related","established"]))) &&
+    counter(e[2]) && same(e[3],{accept:null})) return "oif";
+ return "";
+}
+function ownGuard(r,c) {
+ if(!r || !c || type(r.expr)!="array" || length(r.expr)!=5) return false;
+ let e=r.expr, d=e[0].match ? e[0].match.right : null;
+ if(type(d)!="string" || !match(d,/^[A-Za-z0-9_.-]{1,15}$/)) return false;
+ if(!counter(e[3]) || !same(e[4],{drop:null})) return false;
+ if(c.name=="xray_geo_forward_guard")
+     return same(e[0],comparison(meta("iifname"),"==",d)) &&
+       same(e[1],comparison(meta("nfproto"),"==","ipv4")) &&
+       same(e[2],comparison({"&":[meta("mark"),1073741824]},"==",1073741824));
+ let addr=e[1].match ? e[1].match.right : null, port=e[2].match ? e[2].match.right : null;
+ return type(addr)=="string" && type(port)=="int" && port>0 && port<=65535 &&
+   same(e[0],comparison(meta("iifname"),"!=",d)) &&
+   same(e[1],comparison({payload:{protocol:"ip",field:"daddr"}},"==",addr)) &&
+   same(e[2],comparison({payload:{protocol:"tcp",field:"dport"}},"==",port));
+}
 for(let item in table) {
  let c=item.chain;
  if(c && index(names,c.name)>=0) {
    if(c.comment!="xray-geo:v2" && !(old && !c.comment)) exit(1);
    kinds[c.name]=c.comment=="xray-geo:v2"?"v2":"old";
+   chains[c.name]=c;
  }
  let r=item.rule;
  if(r && index(names,r.chain)>=0) {
+   if(r.chain=="xray_geo_forward_guard" || r.chain=="xray_geo_socks_input") {
+     if(!guardrows[r.chain]) guardrows[r.chain]=[];
+     let kind=netbirdAccept(r,chains[r.chain]);
+     if(kind!="") {
+       if(!injected[r.chain]) injected[r.chain]={};
+       if(injected[r.chain][kind]) exit(1);
+       injected[r.chain][kind]=true;
+       continue;
+     }
+     push(guardrows[r.chain],r);
+   }
    if(r.comment=="xray-geo:v2") continue;
    if(!old || r.comment) exit(1);
    if(!body[r.chain]) body[r.chain]=[];
    push(body[r.chain],r);
  }
+}
+// Permit exact old-hook NetBird forms only alongside a known xray-geo
+// drop rule. The injected rules are not ours and are not deleted by handle.
+for(let n in keys(injected)) {
+ if(length(guardrows[n])!=1 || !ownGuard(guardrows[n][0],chains[n])) exit(1);
+ if(kinds[n]=="v2" && guardrows[n][0].comment!="xray-geo:v2") exit(1);
+ if(kinds[n]=="old" && (guardrows[n][0].comment || !old)) exit(1);
 }
 for(let n in keys(body)) {
  if(kinds[n]!="old") exit(1);
@@ -1118,13 +1207,16 @@ ensure_scaffold() {
 
 
 render_firewall() {
+    # NetBird prepends ACCEPTs to external INPUT/FORWARD hooks. Enforce the
+    # SOCKS guard after DNAT in PREROUTING and the marked-forward guard before
+    # SNAT in POSTROUTING; neither is an external INPUT/FORWARD hook.
     local verdict=drop
     [ "${failure_policy:-fail-closed}" != fail-open ] || verdict=return
     printf '# Managed by xray-geo v2.\n'
     if [ "$mode" = proxy ]; then
         cat <<NFT
 chain xray_geo_socks_input {
-    type filter hook input priority filter - 1; policy accept;
+    type filter hook prerouting priority filter - 1; policy accept;
     comment "xray-geo:v2";
     iifname != "$lan_device" ip daddr $address tcp dport $port counter drop comment "xray-geo:v2"
 }
@@ -1149,7 +1241,7 @@ chain xray_geo_prerouting {
 }
 
 chain xray_geo_forward_guard {
-    type filter hook forward priority filter - 1; policy accept;
+    type filter hook postrouting priority filter - 1; policy accept;
     comment "xray-geo:v2";
     iifname "$lan_device" meta nfproto ipv4 meta mark & $route_mark == $route_mark counter drop comment "xray-geo:v2"
 }
@@ -1158,8 +1250,10 @@ NFT
 }
 guard_present() {
     local preroute forward verdict=drop
+    live_checks || return 1
     if [ "$mode" = proxy ]; then socks_guard_loaded; return; fi
     [ "${failure_policy:-fail-closed}" != fail-open ] || verdict=return
+    guard_hook_current xray_geo_forward_guard postrouting || return 1
     /usr/sbin/nft list chain inet fw4 "$TPROXY_CHAIN" >/dev/null 2>&1 || return 1
     preroute=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_prerouting 2>/dev/null) &&
         forward=$(/usr/sbin/nft -n list chain inet fw4 xray_geo_forward_guard 2>/dev/null) || return 1

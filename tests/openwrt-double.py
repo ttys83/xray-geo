@@ -21,9 +21,12 @@ def emit(obj): print(json.dumps(obj))
 def cfg(): return r/"etc/xray-geo/config.json"
 def nftfile(): return r/"etc/nftables.d/95-xray-geo.nft"
 def table():
+    if get("table-override"): return json.loads(get("table-override"))
     rules=get("firewall"); out=[]
     for n,body in re.findall(r"^chain (\w+) \{\n(.*?)^\}",rules,flags=re.M|re.S):
         attr=dict(family="inet",table="fw4",name=n)
+        hook=re.search(r"type filter hook (\w+) priority (.*?); policy accept;",body)
+        if hook: attr.update(type="filter",hook=hook[1],prio=-145 if hook[1]=="prerouting" and "mangle" in hook[2] else -1,policy="accept")
         if 'comment "xray-geo:v2";' in body: attr["comment"]="xray-geo:v2"
         out.append({"chain":attr})
         for l in body.splitlines():
@@ -98,7 +101,7 @@ elif name=="fw4":
     if a[0]=="check": done(not get("invalid-fw"))
     elif a[0]=="reload":
         if get("invalid-fw"): sys.exit(1)
-        put("firewall",nftfile().read_text() if nftfile().exists() else ""); rm("gate"); record("fw4 reload")
+        put("firewall",nftfile().read_text() if nftfile().exists() else ""); rm("gate"); rm("table-override"); record("fw4 reload")
 elif name=="apk":
     a=[v for v in a if v not in ["--timeout","15"]]; pkgs=set(get("packages").split())
     if a[:2]==["info","-e"]: done(a[2] in pkgs)

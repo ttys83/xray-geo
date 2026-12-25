@@ -86,5 +86,75 @@ class Recovery(unittest.TestCase):
         self.assertIn("lab-lan",r.stdout)
         self.assertNotIn("11111111",r.stdout)
 
+    def test_netbird_live_legacy_and_v2_migration(self):
+        fixture=json.loads((SRC/"tests/fixtures/netbird-forward.json").read_text())
+        table=self.root/"table.json"
+        nft=self.root/"usr/sbin/nft"
+        nft.write_text('#!/bin/sh\ncat "$TESTROOT/table.json"\n'); nft.chmod(0o755)
+        firewall=self.root/"etc/nftables.d/95-xray-geo.nft"
+        firewall.write_text((SRC/"tests/fixtures/1.4-transparent.nft").read_text().replace("lab-lan","br-lan"))
+        # Exact OpenWrt 1.1.6 JSON captured from a router; do not strip the handles or counters.
+        marker="xray-geo:v2"
+        cases=[]
+        cases.append(("legacy migration", fixture, True))
+        import copy
+        marked=copy.deepcopy(fixture)
+        for obj in marked["nftables"]:
+            item=obj.get("chain") or obj["rule"]
+            if item.get("handle") not in (306,307): item["comment"]=marker
+        # The 1.5.0 formerly used a marked forward base chain with the same injected rules.
+        cases.append(("marked migration",marked,True))
+        for expr, label in [
+            ([{"accept":None}],"unconditional accept"),
+            ([{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"counter":{"packets":1,"bytes":42}},{"accept":None}],"other interface"),
+            ([{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"wt0"}},{"counter":{"packets":1,"bytes":42}},{"accept":None}],"broad outbound"),
+            ([{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},{"counter":{"packets":1,"bytes":42}},{"drop":None}],"foreign drop")]:
+            x=copy.deepcopy(marked)
+            for obj in x["nftables"]:
+                if obj.get("rule",{}).get("handle")==306: obj["rule"]["expr"]=expr
+            cases.append((label,x,False))
+        x=copy.deepcopy(marked)
+        for obj in x["nftables"]:
+            if obj.get("chain",{}).get("name")=="xray_geo_forward_guard": obj["chain"]["hook"]="postrouting"
+        cases.append(("unexpected accept in new hook",x,False))
+        x=copy.deepcopy(marked)
+        x["nftables"].append(copy.deepcopy(next(o for o in x["nftables"] if o.get("rule",{}).get("handle")==306)))
+        cases.append(("duplicate accept",x,False))
+        for label, data, ok in cases:
+            with self.subTest(label=label):
+                table.write_text(json.dumps(data))
+                result=self.runsh("live_checks",override="known_firewall() { return 0; }\nclassify_uci() { echo managed; }")
+                self.assertEqual(result.returncode==0,ok,result.stderr)
+
+    def test_netbird_safe_guard_hooks(self):
+        self.assertIn("hook postrouting priority filter - 1", self.runsh("mode=transparent; lan_device=br-lan; render_firewall").stdout)
+        self.assertIn("hook prerouting priority filter - 1", self.runsh("mode=proxy; lan_device=br-lan; address=192.0.2.1; port=1080; render_firewall").stdout)
+
+    def test_netbird_old_proxy_and_ready_hook(self):
+        nft=self.root/"usr/sbin/nft"; table=self.root/"table.json"
+        nft.write_text('#!/bin/sh\ncat "$TESTROOT/table.json"\n'); nft.chmod(0o755)
+        fw=self.root/"etc/nftables.d/95-xray-geo.nft"
+        r=self.runsh("mode=proxy; lan_device=br-lan; address=192.0.2.1; port=1080; render_firewall")
+        fw.write_text(r.stdout.replace("hook prerouting","hook input"))
+        name="xray_geo_socks_input"
+        mark="xray-geo:v2"
+        chain={"family":"inet","table":"fw4","name":name,"handle":11,"type":"filter","hook":"input","prio":-1,"policy":"accept","comment":mark}
+        injected={"chain":name,"handle":12,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},{"counter":{"packets":1,"bytes":42}},{"accept":None}]}
+        guard={"chain":name,"handle":13,"comment":mark,"expr":[{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"192.0.2.1"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":1080}},{"counter":{"packets":0,"bytes":0}},{"drop":None}]}
+        table.write_text(json.dumps({"nftables":[{"chain":chain},{"rule":injected},{"rule":guard}]}))
+        for cmd, expected in [("known_firewall",True),("live_checks",True),("guard_hook_current xray_geo_socks_input prerouting",False)]:
+            p=self.runsh(cmd); self.assertEqual(p.returncode==0,expected,p.stderr)
+        chain["hook"]="prerouting"
+        table.write_text(json.dumps({"nftables":[{"chain":chain},{"rule":injected},{"rule":guard}]}))
+        self.assertNotEqual(self.runsh("live_checks").returncode,0)
+        self.assertNotEqual(self.runsh("guard_hook_current xray_geo_socks_input prerouting").returncode,0)
+        table.write_text(json.dumps({"nftables":[{"chain":chain},{"rule":guard}]}))
+        self.assertEqual(self.runsh("guard_hook_current xray_geo_socks_input prerouting").returncode,0)
+
+    def test_original_manager_hash_is_recognized(self):
+        f=self.root/"old"; f.write_text("test digest double")
+        r=self.runsh('known_cli "$TESTROOT/old"',override="digest() { echo 79ddaa7e4b30d3fcb8207f9a87a4693f314d5a139fa5db643891bea9142fed0f; }")
+        self.assertEqual(r.returncode,0,r.stderr)
+
 if __name__=="__main__":
     unittest.main()
